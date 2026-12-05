@@ -2171,7 +2171,7 @@ detect_leaks=0\"\n\
   )\n\
 endif()\n\
 "
-        DEPENDS blender
+        BUILD_DEPENDS blender
       )
 
       if(WITH_INSTALL_PORTABLE)

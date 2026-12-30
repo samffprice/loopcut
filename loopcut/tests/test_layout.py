@@ -2035,6 +2035,31 @@ class FirstRunTest(unittest.TestCase):
         self.assertEqual(texts(display)["chat.hints.title.l0"], "Then try one:")
         self.assertGreater(hit(display, "chat.hint0")["y"], hit(display, "chat.signin.loopcut")["y"])
 
+    def test_claude_code_is_a_route_of_the_setup_and_its_sign_in_can_take_a_code(self):
+        self.assertEqual(hit(build(needs_setup=True), "chat.signin.claude")["action"], ("sign_in", "claude"))
+        def buttons(**status):
+            display = build(needs_setup=True, sign_in={"claude": status})
+            return {h["id"]: h["action"] for h in display["hits"] if h["id"].startswith("chat.signin.")}
+        self.assertEqual(buttons(status="installing"), {"chat.signin.cancel": ("sign_in_cancel", "claude")})
+        waiting = {"chat.signin.copy": ("sign_in_copy", "claude"), "chat.signin.code": ("sign_in_code", None),
+                   "chat.signin.cancel": ("sign_in_cancel", "claude")}
+        self.assertEqual(buttons(status="waiting", url="https://claude.ai/x"), waiting)
+        del waiting["chat.signin.code"]
+        self.assertEqual(buttons(status="waiting", url="https://claude.ai/x", code_sent=True), waiting, "once")
+        key = build(needs_setup=True, key_needed="OpenAI", claude_code=True)
+        self.assertEqual(hit(key, "chat.key.claude")["action"], ("use_provider", "CLAUDE_CODE"))
+
+    def test_the_rings_give_way_to_a_long_model_name(self):
+        for busy, label, shown in ((False, "Claude Haiku 5.5", True), (True, "Fast", True), (True, "ChatGPT · gpt-6.1-sol-long", False)):
+            with self.subTest(busy=busy, label=label):
+                session = state.new_session()
+                session["busy"] = busy
+                display = layout.build(session, 330, 800, 1, measure, ui={"model_label": label})
+                rings, button = [p for p in display["prims"] if p["t"] == "ring"], hit(display, "input.model")
+                self.assertEqual(bool(rings), shown)
+                for ring in rings:
+                    self.assertGreaterEqual(ring["x"], button["x"] + button["w"])
+
     def test_own_key_provider_without_its_key_asks_for_the_key_not_a_sign_in(self):
         """F0287: picking OpenAI with no key brought back the first-run sign-in card, both accounts connected."""
         display = build(needs_setup=True, key_needed="OpenAI", chatgpt_plan=True, loopcut_signed_in=True)

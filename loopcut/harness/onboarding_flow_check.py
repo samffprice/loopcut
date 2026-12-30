@@ -27,6 +27,12 @@ in a sandbox made with BLENDER_USER_RESOURCES (never a different HOME: a sign-in
                       then the photo card: the setup closes, the panel docks and the request goes out with the
                       photo (to the unreachable service: no credits); no sign-in. With fake stock settings in
                       LOOPCUT_STOCK_BLENDER_DIR the welcome screen is first.
+    --stage claude    the model step's Claude Code card in every state, in both account arms, from
+                      fixture states (the computer's own Claude Code is never started)
+    --stage claude-flow  the whole way for someone without Claude Code, in one go and through the real code: not found,
+                      Install and sign in, a refused sign-in, Try again, the code from the page, ready, the last steps,
+                      Start, and a first message answered in the panel after its approvals. Scripted: only Anthropic's
+                      installer and `claude` itself (tests/fake_claude_code.py, put in place by the "installer").
     --stage clicks    the same fixture, every kind of button (primary, raised, checkbox, its label, ← Back,
                       Start) pressed ONCE after resting on it 1.5 s, as people click, some with the splash rebuilt
                       meanwhile: each acts on the first click
@@ -48,7 +54,7 @@ import bpy
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 parser = argparse.ArgumentParser()
 parser.add_argument("--stage", choices=("fresh", "import", "missing", "resume", "failed", "existing", "existing-again",
-                                        "screens", "clicks"), required=True)
+                                        "screens", "claude", "claude-flow", "clicks"), required=True)
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--suffix", default="", help="added to each screenshot's name, e.g. the window size")
 ARGS = parser.parse_args(argv)
@@ -71,6 +77,12 @@ def check(condition, message: str) -> None:
 check(SANDBOX and Path(SANDBOX) in [USER, *USER.parents], f"not sandboxed: the user folder is {USER}")
 check(os.environ.get("LOOPCUT_SERVICE_URL", "").startswith("http://127.0.0.1"), "LOOPCUT_SERVICE_URL must be local")
 check(os.environ.get("LOOPCUT_CHATGPT_DIR", "").startswith(SANDBOX), "LOOPCUT_CHATGPT_DIR must be in the sandbox")
+if ARGS.stage == "claude-flow":  # Before anything looks for Claude Code: only the scripted one can ever be found.
+    FAKE = Path(SANDBOX) / "fake-claude"
+    (FAKE / "state").mkdir(parents=True, exist_ok=True)
+    os.environ.update({"LOOPCUT_CLAUDE_BIN": str(FAKE / "claude.py"), "CLAUDE_FAKE_STATE": str(FAKE / "state"),
+                       "CLAUDE_FAKE_SCENARIO": "refused", "LOOPCUT_TELEMETRY": "off"})
+    check(not (FAKE / "claude.py").exists(), "claude-flow needs a fresh sandbox")
 import loopcut.onboarding as onboarding  # noqa: E402  (the bundled copy, enabled at startup)
 from loopcut import account, config, settings  # noqa: E402
 
@@ -456,7 +468,7 @@ elif ARGS.stage == "existing-again":
 
     steps(again, dismissed, done)
 
-else:  # screens and clicks: the same fixture
+else:  # screens, claude, claude-flow and clicks: the same fixture
     from datetime import datetime, timezone
 
     granted = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -464,7 +476,10 @@ else:  # screens and clicks: the same fixture
     live = [{"name": "motion_from_text", "backend": "managed", "cost": {"credits_estimate": 10}},
             {"name": "image_to_3d", "backend": "managed", "cost": {"credits_estimate": 80}}]
     signed_in = {"value": False}
-    from loopcut import chatgpt_ui
+    from loopcut import chatgpt_ui, claude_code, claude_ui
+    if ARGS.stage != "claude-flow":
+        claude_ui.request_check = lambda once=False: None  # Never this computer's own Claude Code.
+        claude_ui._state.update(usable=False)
     account.signed_in = lambda: signed_in["value"]
     account.account_line = lambda: "you@example.com  ·  Free plan"
     onboarding._credits = lambda: credits if signed_in["value"] else None
@@ -478,7 +493,8 @@ else:  # screens and clicks: the same fixture
             sales.update(open=open_, plan=plan)
             refresh()
         return run
-    onboarding._connected = lambda: signed_in["value"]
+    if ARGS.stage != "claude-flow":
+        onboarding._connected = lambda: signed_in["value"]
 
     def go(step: str, **state):
         def run():
@@ -516,6 +532,26 @@ else:  # screens and clicks: the same fixture
     def chatgpt(status: str, error: str = ""):
         def run():
             chatgpt_ui._state.update(status=status, error=error, url="https://auth.openai.com/fixture")
+            refresh()
+        return run
+
+    def claude(stage: str = "idle", **values):
+        """The Claude Code card's state: not on this computer unless told otherwise."""
+        def run():
+            claude_ui._state.update({"stage": stage, "error": "", "link": "", "code_sent": False, "looking": False,
+                                     "usable": False, "found": None, "account": {}, "models": [], **values})
+            refresh()
+        return run
+
+    def provider(name: str):
+        def run():
+            prefs().provider = name
+            refresh()
+        return run
+
+    def arm(credits_arm: bool):
+        def run():
+            onboarding._credits_arm = lambda: credits_arm
             refresh()
         return run
 
@@ -590,6 +626,134 @@ else:  # screens and clicks: the same fixture
               go("done"), lambda: expect_modal("done"),
               *one_click("Start", 814, 823, lambda: not onboarding._splash_open() and not wm().splash_modal),
               done)
+    elif ARGS.stage == "claude":
+        found = claude_code.Installed(("claude",), "2.1.358")
+        model = {"about": "", "resolved": "claude-opus-5-6", "efforts": ["low", "medium", "high", "xhigh", "max"], "listed": True}
+        ready = {"usable": True, "found": found, "account": {"loggedIn": True, "email": "you@example.com", "subscriptionType": "max"},
+                 "models": [{**model, "id": "default", "label": "Default"}, {**model, "id": "opus", "label": "Opus"},
+                            {**model, "id": "haiku", "label": "Haiku", "resolved": "claude-haiku-5-5"}]}
+        link = "https://claude.ai/oauth/authorize?fixture"
+        states = (("not-installed", claude()), ("installed", claude(found=found)), ("installing", claude("installing")),
+                  ("waiting", claude("signing_in", found=found, link=link)),
+                  ("code-sent", claude("signing_in", found=found, link=link, code_sent=True)),
+                  ("error", claude(found=found, error="Claude Code did not finish signing in. Try again.")),
+                  ("ready", claude(**ready)))
+        queue = [ensure_prefs, sign_in_now, go("connect")]
+        for credits_arm in (False, True):
+            queue.append(arm(credits_arm))
+            for name, state in states:
+                queue += [state, capture("connect", f"{'credits' if credits_arm else 'plans'}-{name}")]
+            queue += [provider("CLAUDE_CODE"), capture("connect", f"{'credits' if credits_arm else 'plans'}-chosen"),
+                      go("done"), capture("done", f"{'credits' if credits_arm else 'plans'}-done"), provider("LOOPCUT"), go("connect")]
+        steps(*queue, done)
+    elif ARGS.stage == "claude-flow":
+        source = Path(__file__).resolve().parents[1] / "tests" / "fake_claude_code.py"
+        # The one replaced line of the install: what the downloaded script does, after a moment.
+        claude_code.install_command = lambda: (sys.executable, "-c", "import shutil, sys, time; print('Installing', flush=True); "
+                                               "time.sleep(4); shutil.copy(sys.argv[1], sys.argv[2])", str(source), str(FAKE / "claude.py"))
+
+        def scenario(name: str) -> None:
+            os.environ["CLAUDE_FAKE_SCENARIO"] = name
+
+        def card(status: str):
+            return lambda: claude_ui.status()["status"] == status
+
+        def awaiting():
+            from loopcut import state
+            return next((i for i in state.session()["items"] if i.get("status") == "awaiting"), None)
+
+        def flow():
+            """Each yield waits: for a condition (what, test), or for a moment so the screen has drawn."""
+            from loopcut import agent, state
+            from loopcut.ui import host
+            ensure_prefs()
+            go("account")()
+            yield
+            sign_in_now()
+            go("connect")()
+            yield "the look for Claude Code", lambda: claude_ui.usable() is False and not claude_ui.busy()
+            check(not claude_ui.is_installed(), f"found one already: {claude_ui._state['found']}")
+            capture("connect", "1-not-installed")()
+            call(bpy.ops.loopcut.claude_connect)
+            yield "the installer", card("installing")
+            yield
+            capture("connect", "2-installing")()
+            yield "the refused sign-in", card("error")
+            check(claude_ui.is_installed() and not claude_ui.is_ready(), "a refused sign-in must leave Claude Code installed, not ready")
+            check(prefs().provider != "CLAUDE_CODE", "a refused sign-in changed the model")
+            capture("connect", "3-refused")()
+            scenario("code")
+            call(bpy.ops.loopcut.claude_connect)
+            yield "the sign-in page's link", lambda: card("waiting")() and claude_ui.status()["url"]
+            yield
+            capture("connect", "4-browser")()
+            problem = claude_ui.paste_code("https://claude.ai/not-a-code")
+            check(problem, "a link was taken for a code")
+            check(claude_ui.paste_code("fixture-code-1234") == "", "the code was not taken")
+            yield "Claude Code to be ready", lambda: claude_ui.is_ready() and card("idle")()
+            check(prefs().provider == "CLAUDE_CODE" and prefs().model == config.CLAUDE_CODE_MODEL,
+                  f"the model is {prefs().provider} {prefs().model}")
+            check(onboarding._connected(), "the setup does not count Claude Code as connected")
+            yield
+            capture("connect", "5-ready")()
+            call(bpy.ops.loopcut.onboarding_step, step="privacy", save=True, provider="CLAUDE_CODE")
+            yield
+            capture("privacy", "6-privacy")()
+            call(bpy.ops.loopcut.onboarding_step, step="done", save=True)
+            yield
+            capture("done", "7-done")()
+            call(bpy.ops.loopcut.onboarding_try, card="")
+            yield "the setup to close", lambda: not wm().splash_modal and not onboarding._splash_open()
+            yield "the panel", lambda: host.find_panel(window()) is not None
+            check(progress()["done"], f"progress is {progress()}")
+            scenario("tool")
+            prefs().auto_run = False
+            text = "Paint the cube red."
+            check(agent.send(text), "the first message was refused")
+            asked = 0
+            while True:
+                yield "the turn to go on", lambda: awaiting() is not None or not state.session()["busy"]
+                if awaiting() is None:
+                    break
+                yield
+                asked += 1
+                shot(f"8-asks-{asked}")
+                check(agent.decide(True), "the approval was not taken")
+                yield
+            yield
+            items = state.session()["items"]
+            said = [i["text"] for i in items if i["kind"] == "assistant"]
+            check(state.session().get("turn_outcome") == "completed" and "Painted it red." in " ".join(said), f"the turn: {items}")
+            check(asked >= 1 and not [i for i in items if i.get("status") == "failed"], f"asked {asked} times: {items}")
+            got = (FAKE / "state" / "record.jsonl").read_text(encoding="utf-8")
+            check(text in got and "claude-opus-5-6" in got, "Claude Code did not get the message, or not on Opus 5.6")
+            check("fixture-code-1234" in got, "the page's code did not reach Claude Code")
+            shot("9-answered")
+            texts = [q.read_text(encoding="utf-8", errors="replace") for q in Path(SANDBOX).rglob("*")
+                     if q.is_file() and FAKE not in q.parents and q.suffix in (".json", ".jsonl", ".log", ".txt")]
+            check(not [t for t in texts if "fixture-code-1234" in t], "the sign-in code was written to a file")
+
+        running, waiting_for = flow(), {"test": None, "what": "", "until": 0.0}
+
+        def tick():
+            try:
+                for area in window().screen.areas:
+                    area.tag_redraw()
+                if waiting_for["test"] is not None:
+                    if not waiting_for["test"]():
+                        check(time.monotonic() < waiting_for["until"], f"waited too long for {waiting_for['what']}: "
+                              f"{claude_ui.status()} {claude_ui._state['usable']}")
+                        return 0.3
+                    refresh()
+                what = next(running)
+                waiting_for.update(test=what and what[1], what=what and what[0], until=time.monotonic() + 60)
+                return 0.3 if what else 1.5
+            except StopIteration:
+                done()
+            except Exception:
+                traceback.print_exc()
+                fail("a step raised")
+        bpy.app.timers.register(tick, first_interval=3.0, persistent=True)
     else:
         steps(welcome, ensure_prefs, go("account"), capture("account", "1-account"), waiting,
               capture("account", "1b-account-waiting"), failed, capture("account", "1c-account-failed"),

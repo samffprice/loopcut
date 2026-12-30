@@ -550,6 +550,8 @@ def _model_line(cfg: config.Config | None) -> str:
     if cfg is None or not cfg.model:
         return ""
     prefs, source = settings.preferences(), cloud.model_source()
+    if config.claude_code(getattr(cfg, "base_url", "")):  # Claude Code tells its model which one it is.
+        return "You run in the user's own Claude Code, signed in by them; they pick the model in Loopcut's model menu."
     name = account.model_label(cfg.model) if source == "loopcut" else cfg.model
     route = MODEL_ROUTES.get(source) or (f"the user's own {settings.provider_label(prefs.provider)} key"
                                          if prefs is not None else "")
@@ -583,7 +585,7 @@ def _extras_line(cfg: config.Config | None) -> str:
         return ""
     try:
         from . import cloud
-        if config.on_service(cfg.base_url) or config.chatgpt_plan(cfg.base_url):
+        if config.on_service(cfg.base_url) or config.chatgpt_plan(cfg.base_url) or config.claude_code(cfg.base_url):
             return line
         runtime = cloud._runtime
         paid = runtime is not None and any(d.get("backend") == "managed" for d in runtime.descriptors())
@@ -681,7 +683,8 @@ def _configure(turn: Turn, session: dict | None = None) -> None:
     ORCH_SPEC, keep mode resolved per role; otherwise the single loop. With LOOPCUT_WORKSPACE on, the
     single loop is WORKSPACE_SPEC, and so is a conversation the router sent there (session["mode"]);
     an orchestrated conversation that never delegated may be sent there by the router (_route). With
-    LOOPCUT_CODEX_APP on, every turn is the workspace's, run by Codex (CODEX_SPEC). Raises ConfigError."""
+    LOOPCUT_CODEX_APP on, every turn is the workspace's, run by Codex (CODEX_SPEC); on the Claude Code provider, by the
+    user's own Claude Code (CLAUDE_SPEC). Raises ConfigError."""
     session = session if session is not None else state.session()
     from . import cloud
     cloud.sync_settings()
@@ -693,6 +696,10 @@ def _configure(turn: Turn, session: dict | None = None) -> None:
         turn.config, turn.spec, turn.codex = _turn_config(), CODEX_SPEC, codex
         return
     roles = config.load_roles()
+    if config.claude_code(roles.orchestrator.base_url):
+        session["mode"] = "workspace"
+        turn.config, turn.spec = _turn_config(), CLAUDE_SPEC
+        return
     # The disk cache normally supplies this before the first refresh completes. With no
     # known index yet (or an older server), the open single loop is safe for the first turn.
     orchestrate = roles.orchestrate and cloud.prompt_index_available()
@@ -2175,6 +2182,9 @@ def _workspace_turn(session: dict, turn: Turn) -> None:
         if getattr(turn, "codex", None):
             from . import codex_app
             available = {s["name"] for s in codex_app.dynamic_tools()} | {"shell"}
+        elif getattr(turn, "spec", None) is CLAUDE_SPEC:
+            from . import claude_app
+            available = {s["name"] for s in claude_app.mcp_tools()} | {"shell"}
         else:
             available = {s["function"]["name"] for s in _workspace_schemas()}
         options = {**options, "available_tools": available | set(options.get("available_tools", ()))}
@@ -2197,6 +2207,17 @@ def _codex_turn(session: dict, turn: Turn, cfg: config.Config, run_tool, ensure_
 # LOOPCUT_CODEX_APP: the workspace turn run by Codex's own agent loop, Loopcut's live tools as its dynamic tools.
 CODEX_SPEC = dataclasses.replace(
     WORKSPACE_SPEC, drive=lambda session, turn, cfg, run_tool, ensure_checkpoint: _codex_turn(
+        session, turn, cfg, run_tool, ensure_checkpoint))
+
+
+def _claude_turn(session: dict, turn: Turn, cfg: config.Config, run_tool, ensure_checkpoint) -> str:
+    from . import claude_app
+    return claude_app.run_turn(session, turn, cfg, run_tool, ensure_checkpoint)
+
+
+# The Claude Code provider: the workspace turn run by the user's own Claude Code, Loopcut's live tools as its MCP server.
+CLAUDE_SPEC = dataclasses.replace(
+    WORKSPACE_SPEC, drive=lambda session, turn, cfg, run_tool, ensure_checkpoint: _claude_turn(
         session, turn, cfg, run_tool, ensure_checkpoint))
 
 
@@ -3166,13 +3187,16 @@ def run_loop(session: dict, turn: Turn, spec: LoopSpec, run_tool=_run_tool_on_ma
         turn.error_code = _error_code(ex)
         handled_refusal = False
         from . import nudges
-        stopped = nudges.chatgpt_card(getattr(ex, "code", "")) if spec.role != "worker" else None
+        stopped = (nudges.chatgpt_card(getattr(ex, "code", "")) or nudges.claude_card(ex)) if spec.role != "worker" else None
         if stopped is not None:
             if ex.code == "subscription_sharing_usage_limit_exceeded":
                 reset = nudges.chatgpt_reset(ex.details)
                 request["loopcut_chatgpt_limit"] = {"resets_at": reset}
                 stopped["model"] = getattr(cfg, "model", "") or ""  # What the card's Retry checks (nudges.PlanRetry).
-            items.append(stopped)  # The ChatGPT plan stopped: offer Loopcut's models for the same chat (M2).
+            items.append(stopped)  # The user's plan stopped: offer Loopcut's models for the same chat (M2).
+            if ex.code in ("claude_signed_out", "claude_not_installed"):
+                from . import claude_ui
+                claude_ui.request_check()  # What the panel and Preferences show was out of date.
         elif own_key_text := own_key.chat_text(ex, getattr(turn, "own_key", None),
                                                     getattr(turn.config, "model", "")):
             # The user's own key: the sentence its check shows in Preferences and above the composer (own_key.py).

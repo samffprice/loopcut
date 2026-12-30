@@ -508,7 +508,10 @@ def _drop_weak_references(path: str) -> None:
     file: every inspect_scene and render_job after the perfume_ad eval's merge refused the scene.
     Python can't clear one (read-only; emptying the path leaves "" behind), but a copy never
     carries it, so each such datablock is swapped for its copy, which takes its users and, when
-    editable, its name. A mesh's copy has a copy of its shape keys, which takes their users too (_replace)."""
+    editable, its name. A mesh's copy has a copy of its shape keys, which takes their users too (_replace).
+
+    A copied node tree shows inputs its nodes hide (Principled's Subsurface IOR) until something updates it, and the
+    next message then told the model that the user had changed the material: so it is updated here."""
     import bpy
     source = os.path.realpath(path)
     marked = [idb for idb in _datablocks() if idb.library_weak_reference is not None
@@ -520,6 +523,9 @@ def _drop_weak_references(path: str) -> None:
     bpy.data.batch_remove(doomed)
     for _old, new, name, keys in swaps:
         _set_name(new, name)
+        tree = new if new.id_type == "NODETREE" else getattr(new, "node_tree", None)
+        if tree is not None:
+            tree.interface_update(bpy.context)
         if keys:  # The copy's own shape keys, named after the original's.
             _set_name(new.shape_keys, keys)
 
@@ -530,10 +536,17 @@ def _append(path: str) -> list:
     arrived."""
     import bpy
     before = {idb.session_uid for idb in ownership.all_ids(local=False)}
+    scenes = {scene.session_uid for scene in bpy.data.scenes}
     with bpy.data.libraries.load(path, link=False) as (source, target):
         for attr in ownership.ID_COLLECTIONS:
             if hasattr(source, attr):
                 setattr(target, attr, list(getattr(source, attr)))
+    # A compositor's Render Layers node brings the scene it renders, and the result's collections under it: they
+    # counted as placed there, and nothing of a build showed in the user's scene (harness/apply_scene_check.py).
+    # Its users go to the live scene. A build that also composites a second scene of its own gets the live one there.
+    for scene in [scene for scene in bpy.data.scenes if scene.session_uid not in scenes]:
+        scene.user_remap(bpy.context.scene)
+        bpy.data.scenes.remove(scene)
     for library in list(bpy.data.libraries):
         if _abs(library.filepath) == os.path.realpath(path):
             bpy.data.libraries.remove(library)

@@ -68,7 +68,8 @@ def _connections_cached() -> dict:
         except Exception as ex:  # An unreadable sign-in file must not stop the panel drawing.
             print(f"Loopcut: could not read the ChatGPT sign-in: {ex!r}")
             chatgpt = False
-        cached = ({"chatgpt_plan": chatgpt, "loopcut_signed_in": account.signed_in(),
+        from .. import claude_ui
+        cached = ({"chatgpt_plan": chatgpt, "loopcut_signed_in": account.signed_in(), "claude_code": claude_ui.is_ready(),
                    "tips_off": nudges.tips_off()}, time.monotonic())
         _runtime["connections"] = cached
     return cached[0]
@@ -96,7 +97,7 @@ def _key_needed(needs_setup: bool) -> str:
     """The own-key provider chosen in Preferences that still has no usable setup ("OpenAI"): the panel asks for
     its key rather than showing the first-run sign-in card while the user's accounts stay connected (F0287)."""
     prefs = settings.preferences() if needs_setup else None
-    if prefs is None or prefs.provider in {"LOOPCUT", "CHATGPT"}:
+    if prefs is None or prefs.provider in {"LOOPCUT", "CHATGPT", "CLAUDE_CODE"}:
         return ""
     return settings.provider_label(prefs.provider)
 
@@ -177,7 +178,7 @@ def draw_area() -> None:
     model_note = settings.model_menu_note() if state.ui.get("model_menu") else ""
     efforts = settings.effort_options() if state.ui.get("model_menu") else []
     from .. import cloud_jobs, playback, rig_gate, workspace
-    from .. import chatgpt_ui, onboarding, own_key_ui
+    from .. import chatgpt_ui, claude_ui, onboarding, own_key_ui
     if any(item["kind"] == "user" for item in session["items"]):
         onboarding.dismiss_hints()
     display = layout.build(session, region.width, region.height, context.preferences.system.ui_scale,
@@ -191,7 +192,7 @@ def draw_area() -> None:
                             "watch_rigs": rig_gate.watchable(session),
                             "context_budget": budget, "model_options": options, "model_note": model_note, "model_efforts": efforts, "model_label": f"{key_needed} · no key" if key_needed else settings.model_label(model),
                             "hints_dismissed": onboarding.hints_dismissed(),
-                            "sign_in": {"loopcut": account.status(), "chatgpt": chatgpt_ui.status()},
+                            "sign_in": {"loopcut": account.status(), "chatgpt": chatgpt_ui.status(), "claude": claude_ui.status()},
                             "update": update.banner(), "cloud_jobs": cloud_jobs.ui_rows(),
                             "local_processes": workspace.live_rows(), "left_running": workspace.left_rows(),
                             "service_policy": {key: getattr(prefs, key, default) for key, default in cloud_account.DEFAULTS.items()},
@@ -685,6 +686,8 @@ def _do_action(session: dict, action, drawn: tuple | None = None, display: dict 
     elif kind == "sign_in":
         if index == "chatgpt":
             bpy.ops.loopcut.chatgpt_sign_in()
+        elif index == "claude":
+            bpy.ops.loopcut.claude_connect()
         else:
             bpy.ops.loopcut.sign_in()
     elif kind == "sign_in_new":
@@ -692,14 +695,20 @@ def _do_action(session: dict, action, drawn: tuple | None = None, display: dict 
     elif kind == "sign_in_copy":
         if index == "chatgpt":
             bpy.ops.loopcut.chatgpt_copy_link()
+        elif index == "claude":
+            bpy.ops.loopcut.claude_copy_link()
         else:
             bpy.ops.loopcut.copy_sign_in_link()
     elif kind == "sign_in_cancel":
         if index == "chatgpt":
             bpy.ops.loopcut.chatgpt_cancel()
+        elif index == "claude":
+            bpy.ops.loopcut.claude_cancel()
         else:
             bpy.ops.loopcut.cancel_sign_in()
-    elif kind == "use_provider" and index in {"CHATGPT", "LOOPCUT"} and not session["busy"]:
+    elif kind == "sign_in_code":
+        bpy.ops.loopcut.claude_paste_code()
+    elif kind == "use_provider" and index in {"CHATGPT", "LOOPCUT", "CLAUDE_CODE"} and not session["busy"]:
         prefs = settings.preferences()  # The user's own pick, from the add-your-key prompt (layout._key_prompt).
         if prefs is not None:
             prefs.provider = index
@@ -708,11 +717,12 @@ def _do_action(session: dict, action, drawn: tuple | None = None, display: dict 
             config_changed()
     elif kind == "own_key":
         _close_popups()
-        from .. import chatgpt_ui
+        from .. import chatgpt_ui, claude_ui
         account.cancel_sign_in()
         chatgpt_ui.cancel_sign_in()
+        claude_ui.cancel()
         prefs = settings.preferences()
-        if prefs is not None and prefs.provider in {"LOOPCUT", "CHATGPT"}:
+        if prefs is not None and prefs.provider in {"LOOPCUT", "CHATGPT", "CLAUDE_CODE"}:
             prefs.provider = "OPENAI"
         _open_settings()
     elif kind == "example_request":
@@ -900,6 +910,11 @@ def _offer_action(session: dict, index: int, choice: int) -> None:
         bpy.ops.loopcut.sign_in()
     elif do == "sign_in_chatgpt":
         bpy.ops.loopcut.chatgpt_sign_in()
+    elif do == "connect_claude":
+        bpy.ops.loopcut.claude_connect()
+    elif do == "retry_turn" and not session["busy"] and state.can_resume(session):
+        item["resolved"] = "Trying again."
+        agent.resume()
     elif do == "web":
         cloud_http.validate_url(arg)
         account.open_browser(arg)

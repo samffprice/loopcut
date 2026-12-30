@@ -62,7 +62,8 @@ STEPS = (*NUMBERED, "showcase")
 OPERATORS = ("import_blender_settings", "onboarding_step", "onboarding_own_key", "onboarding_no_account",
              "onboarding_claim", "onboarding_try", "sign_in", "cancel_sign_in", "open_sign_in_page",
              "copy_sign_in_link", "chatgpt_sign_in", "chatgpt_cancel", "chatgpt_copy_link", "fetch_models",
-             "onboarding_change_model", "chatgpt_check")
+             "onboarding_change_model", "chatgpt_check", "claude_connect", "claude_cancel", "claude_copy_link",
+             "claude_paste_code")
 STARTING_PATIENCE = 15  # Seconds of "Loopcut is starting…" before it says to restart.
 _registered = False  # Between register() and unregister(): the watchdog never opens a setup outside it.
 MEDIA = Path(__file__).parent / "media"
@@ -79,6 +80,10 @@ def _connected() -> bool:
     prefs = settings.preferences()
     if prefs is not None and prefs.provider == "CHATGPT" and not _on_chatgpt_plan():
         return False
+    if prefs is not None and prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        if claude_ui.usable() is False:  # Not looked for yet in this session: as connected as it was left.
+            return False
     try:
         config.load()
     except config.ConfigError:
@@ -316,8 +321,11 @@ def _signature() -> tuple:
              bool(_state["starting_since"]) and now - _state["starting_since"] >= STARTING_PATIENCE,
              None if credits is None else repr(sorted(credits.items())))
     if step == "connect":
-        ready = chatgpt_ui.readiness()
-        shown += (_on_chatgpt_plan(), ready["status"], ready["code"], ready.get("note", ""))
+        from . import claude_ui
+        ready, claude = chatgpt_ui.readiness(), claude_ui.status()
+        shown += (_on_chatgpt_plan(), ready["status"], ready["code"], ready.get("note", ""), claude["status"],
+                  claude["error"], bool(claude["url"]), claude["code_sent"], claude_ui.busy(), claude_ui.usable(),
+                  claude_ui.is_installed(), len(claude_ui.models()))
     elif step == "how":
         shown += (_account_plan(), _unit_prices(_descriptors()))
     elif step == "showcase":
@@ -767,6 +775,11 @@ def _draw_connect(layout, context) -> None:
     elif prefs.provider == "CHATGPT":
         from . import chatgpt_ui
         chatgpt_ui.draw(group.column(align=True), prefs)
+    elif prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        if claude_ui.busy():
+            _watch_popup(context)
+        claude_ui.draw(group.column(align=True), prefs)
     else:
         if prefs.provider == "CUSTOM":
             group.prop(prefs, "base_url")
@@ -818,9 +831,9 @@ def _refresh_popups():
         if changed:
             region.tag_refresh_ui()
             region.tag_redraw()
-    from . import chatgpt_ui
+    from . import chatgpt_ui, claude_ui
     busy = (account.status()["status"] in ("starting", "waiting")
-            or chatgpt_ui.status()["status"] == "waiting" or _credits_pending())
+            or chatgpt_ui.status()["status"] == "waiting" or claude_ui.busy() or _credits_pending())
     return _REFRESH_SECONDS if busy and _popups else None
 
 
@@ -1490,6 +1503,8 @@ def _draw_sign_in(layout, context) -> None:
         right = _option(column, name, line, _icon("person"), tag, tag_color=tag_color)
         right.operator("loopcut.chatgpt_sign_in", text="Sign in" if credits else "Sign in with ChatGPT", depress=True)
     column.separator(factor=CARD_GAP)
+    _draw_claude(column, context, credits)
+    column.separator(factor=CARD_GAP)
     if credits and account.signed_in():
         _draw_byo_rest(column)
         return
@@ -1510,6 +1525,51 @@ def _draw_sign_in(layout, context) -> None:
     _back(left, "how" if account.signed_in() else "account")  # Without an account the setup skipped "how".
     if not account.signed_in():  # And a way on: the setup comes back next start.
         _step_link(right, "Skip for now", "privacy")
+
+
+CLAUDE_LINE = "Uses your Claude plan, through Claude Code on this computer."
+CLAUDE_INSTALL_LINE = "Uses your Claude plan. Loopcut installs Claude Code for you."
+
+
+def _draw_claude(column, context, credits: bool) -> None:
+    """The Claude Code choice (claude_ui.py): one button that installs it when it is missing, opens its own sign-in and
+    makes it the model. Someone who already uses Claude Code is one press away."""
+    from . import claude_ui
+    claude_ui.request_check(once=True)
+    if claude_ui.busy():
+        _watch_popup(context)
+    now, icon, tag = claude_ui.status(), _icon("computer"), ZERO_TAG if credits else ""
+
+    def option(line: str, line_icon: str = "", color=MUTED, own_icon=None):
+        return _option(column, "Claude Code", line, own_icon or icon, tag, line_icon, color, tag_color=SUCCESS)
+    if now["status"] == "waiting":
+        right = option("Checking the code…" if now["code_sent"] else "Waiting for your browser. It shows a code? Copy it, then Paste code.",
+                       "wait")
+        row = right.row(align=False)
+        row.operator("loopcut.claude_copy_link", text="Copy link")
+        cancel = row.row()
+        cancel.alignment = "RIGHT"
+        _link(cancel, "loopcut.claude_cancel", "Cancel")
+        if not now["code_sent"]:  # A row of its own: three in one cut their words off.
+            right.operator("loopcut.claude_paste_code", text="Paste code")
+    elif now["status"] == "installing":
+        _link(option("Installing Claude Code from claude.ai…", "wait"), "loopcut.claude_cancel", "Cancel")
+    elif now["status"] == "checking" or claude_ui.busy():
+        option("Looking for Claude Code on this computer…", "wait")
+    elif now["status"] == "error":
+        option(_sentence(now["error"]), "error", DANGER).operator("loopcut.claude_connect", text="Try again")
+    elif claude_ui.is_ready() and settings.preferences().provider == "CLAUDE_CODE":
+        prefs = settings.preferences()
+        right = option(claude_ui.account_line(), own_icon=_icon("done"))
+        right.menu("LOOPCUT_MT_models", text=settings.claude_model_text(prefs.model))
+        props = right.operator("loopcut.onboarding_step", text="Continue", depress=True)
+        props.step, props.save, props.provider = "privacy", True, "CLAUDE_CODE"
+    elif claude_ui.is_ready():
+        option(claude_ui.account_line(), own_icon=_icon("done")).operator("loopcut.claude_connect", text="Use Claude Code")
+    elif claude_ui.is_installed():
+        option(CLAUDE_LINE).operator("loopcut.claude_connect", text="Sign in")
+    else:
+        option(CLAUDE_INSTALL_LINE).operator("loopcut.claude_connect", text="Install and sign in")
 
 
 ZERO_TAG = "chat: 0 credits"
@@ -1542,6 +1602,9 @@ def _connected_route(prefs) -> tuple[dict, str, str]:
     from . import chatgpt_ui
     if prefs.provider == "CHATGPT":
         return _icon("person"), "ChatGPT", chatgpt_ui.account_line()
+    if prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        return _icon("computer"), "Claude Code", claude_ui.account_line()
     if prefs.provider == "LOOPCUT":
         return _row_mark(), "Loopcut models", settings.model_label(prefs.model)
     if prefs.provider == "OLLAMA":
@@ -1599,6 +1662,8 @@ def _route_line(provider: str) -> str:
         return "Loopcut models"
     if provider == "CHATGPT":
         return "ChatGPT, on your plan"
+    if provider == "CLAUDE_CODE":
+        return "Claude, through your Claude Code"
     if provider == "OLLAMA":
         return settings.provider_label(provider)  # On this computer: no key.
     return f"{settings.provider_label(provider)}, with your key"
@@ -1866,6 +1931,8 @@ def _report_move_now(current: str | None, target: str, provider: str, skip: bool
             _report(_model_step(), "skip")  # The credits arm's "Skip for now" (Loopcut's AI when nothing is connected).
         elif provider == "LOOPCUT":
             _report(_model_step(), "loopcut")
+        elif provider == "CLAUDE_CODE":
+            _report("own_key", "own_key", code="claude_picked")
         elif provider != "CHATGPT" and not _on_chatgpt_plan():
             _report(_model_step(), "skip")  # Only offered without an account.
     if target == "done":
@@ -1983,15 +2050,16 @@ class LOOPCUT_OT_onboarding_own_key(bpy.types.Operator):
 
     def execute(self, context):
         if self.enable:
-            from . import chatgpt_ui
+            from . import chatgpt_ui, claude_ui
             account.cancel_sign_in()
             chatgpt_ui.cancel_sign_in()
+            claude_ui.cancel()
         if self.enable and not _state["own_key"]:
             _report(_model_step(), "own_key")
         _state["own_key"] = self.enable
         prefs = settings.preferences()
         if prefs is not None:
-            if self.enable and prefs.provider in {"LOOPCUT", "CHATGPT"}:
+            if self.enable and prefs.provider in {"LOOPCUT", "CHATGPT", "CLAUDE_CODE"}:
                 _state["left_chatgpt"] = prefs.provider == "CHATGPT"
                 prefs.provider = "OPENAI"
             elif (not self.enable and _state["left_chatgpt"] and prefs.provider == "OPENAI"
@@ -2013,7 +2081,7 @@ class LOOPCUT_OT_onboarding_step(bpy.types.Operator):
 
     step: bpy.props.EnumProperty(items=[(s, s, "") for s in ("setup", *STEPS)])
     save: bpy.props.BoolProperty()
-    provider: bpy.props.EnumProperty(items=[(s, s, "") for s in ("CURRENT", "LOOPCUT", "CHATGPT")],
+    provider: bpy.props.EnumProperty(items=[(s, s, "") for s in ("CURRENT", "LOOPCUT", "CHATGPT", "CLAUDE_CODE")],
                                      default="CURRENT", options={"HIDDEN", "SKIP_SAVE"})
     skip: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})  # A "Skip for now", told apart in setup events.
 
@@ -2021,8 +2089,9 @@ class LOOPCUT_OT_onboarding_step(bpy.types.Operator):
         if _state["step"] == "account":
             account.cancel_sign_in()  # Leaving must not let a pending account change the model later.
         if _state["step"] == "connect":
-            from . import chatgpt_ui
+            from . import chatgpt_ui, claude_ui
             chatgpt_ui.cancel_sign_in()
+            claude_ui.cancel()
         prefs = settings.preferences()
         if self.provider != "CURRENT" and prefs is not None and prefs.provider != self.provider:
             prefs.provider = self.provider

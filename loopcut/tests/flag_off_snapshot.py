@@ -121,7 +121,8 @@ def _records(splash) -> list:
 
 def splash(folder: Path = PACKAGE, name: str = "_flag_off_splash") -> dict:
     """Every setup step for a signed-in account without account.billing, drawn with test_onboarding's recording
-    layout and private fake bpy (loaded from `folder`)."""
+    layout and private fake bpy (loaded from `folder`). Without the Claude Code card, which came later and has its own
+    tests there: these snapshots are about billing."""
     sys.path.insert(0, str(HERE))
     import test_onboarding as base
     saved = base.PACKAGE, base.NAME
@@ -145,6 +146,7 @@ def splash(folder: Path = PACKAGE, name: str = "_flag_off_splash") -> dict:
                     patch.object(on, "_account_plan", return_value="free"), \
                     patch.object(on, "_descriptors", return_value=case.LIVE), \
                     patch.object(on, "_connected", return_value=True), \
+                    patch.object(on, "_draw_claude", create=True), \
                     patch.object(account, "account_line", return_value="tester@example.test"):
                 for billing in (True, False):
                     with patch.object(on.config, "billing_open", return_value=billing):

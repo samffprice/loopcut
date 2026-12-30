@@ -107,10 +107,10 @@ def developer_instructions(addons_line: str = "") -> str:
     return f"{PROMPT}\n\n{addons_line}" if addons_line else PROMPT
 
 
-def dynamic_tools() -> list[dict]:
-    """DYNAMIC as Codex dynamic tools, with the schemas and descriptions the HTTP loop sends."""
+def dynamic_tools(live=DYNAMIC) -> list[dict]:
+    """live (and the cloud tools) as Codex dynamic tools, with the schemas and descriptions the HTTP loop sends."""
     by_name = {s["function"]["name"]: s["function"] for s in agent._tool_schemas() + workspace.SCHEMAS}
-    names = [*DYNAMIC, *(name for name in by_name if cloud.is_tool(name))]
+    names = [*live, *(name for name in by_name if cloud.is_tool(name))]
     return [{"type": "function", "name": name, "description": by_name[name]["description"],
              "inputSchema": by_name[name]["parameters"]} for name in names if name in by_name]
 
@@ -277,7 +277,8 @@ class Server:
 
 class CodexTurn:
     """One user turn in a Codex thread: started, its events turned into chat items and messages, its dynamic
-    tool calls run through run_tool, its approvals asked through Loopcut's cards."""
+    tool calls run through run_tool, its approvals asked through Loopcut's cards. claude_app.ClaudeTurn builds on the
+    parts that are not Codex's own: card, approve, call_tool."""
 
     def __init__(self, session: dict, turn, cfg: config.Config, app: config.CodexApp, ws: Path, server: Server,
                  run_tool, ensure_checkpoint):
@@ -291,6 +292,7 @@ class CodexTurn:
         self.error = ""
         self.interrupted_at = 0.0
         self.steering = True
+        self.step = None, None    # The scene before and after the last tool call, where it was measured.
 
     # -------------------------------------------------------------- the turn
 
@@ -540,13 +542,17 @@ class CodexTurn:
         return False
 
     def tool_call(self, params: dict) -> dict:
-        """A dynamic tool call: run as agent.run_loop runs a tool (approval, checkpoint, card, the scene's
-        before and after), recorded in the conversation, answered with its text and image."""
-        name, raw = str(params.get("tool") or ""), params.get("arguments")
+        return _reply(*self.call_tool(str(params.get("callId") or ""), str(params.get("tool") or ""), params.get("arguments")))
+
+    def live_tools(self) -> tuple:
+        return DYNAMIC
+
+    def call_tool(self, call_id: str, name: str, raw) -> tuple[str, bool, Path | None]:
+        """One of Loopcut's tools, run as agent.run_loop runs a tool (approval, checkpoint, card, the scene's
+        before and after) and recorded in the conversation: its text, whether it worked, and its image."""
         arguments = json.dumps(raw if isinstance(raw, dict) else {})
-        call_id = str(params.get("callId") or "")
-        if name not in DYNAMIC and not cloud.is_tool(name):
-            return _reply(f"Unknown tool {name!r}: Loopcut's tools here are {', '.join(DYNAMIC)}.", False)
+        if name not in self.live_tools() and not cloud.is_tool(name):
+            return f"Unknown tool {name!r}: Loopcut's tools here are {', '.join(self.live_tools())}.", False, None
         summary, code = agent._describe(llm.ToolCall(id=call_id, name=name, arguments=arguments))
         card = state.item_tool(name, summary, code)
         self.items.append(card)
@@ -562,7 +568,7 @@ class CodexTurn:
                                                       agent._image_what(text), file_preview=file_image))
         conversations.save(self.session)
         agent._redraw()
-        return _reply(text, ok, image)
+        return text, ok, image
 
     def run_dynamic(self, card: dict, name: str, arguments: str) -> tuple[str, bool, Path | None, bool]:
         if name == "open_file":
@@ -597,6 +603,7 @@ class CodexTurn:
         if getattr(result, "scene_before", None) is not None:
             self.turn.scene_before = self.turn.scene_before or result.scene_before
             self.turn.scene_after = result.scene_after
+            self.step = result.scene_before, result.scene_after
         for guard in getattr(result, "guard_notes", None) or ():
             self.items.append(state.item_guard(guard["text"], guard["modifiers"]))
         if getattr(result, "receipt", ""):

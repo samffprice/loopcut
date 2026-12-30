@@ -34,6 +34,11 @@ TOOL_LABELS = {
     "run_python": ("Runs a script", "Ran a script"),
     "run_blender": ("Runs Blender in the background", "Ran Blender in the background"),
     "shell": ("Runs a command", "Ran a command"),
+    "read_file": ("Reads a file", "Read a file"),
+    "write_file": ("Writes a file", "Wrote a file"),
+    "edit_file": ("Edits a file", "Edited a file"),
+    "view_image": ("Looks at a picture", "Looked at a picture"),
+    "list_files": ("Looks for files", "Looked for files"),
     "import_asset": ("Adds a library model", "Added a library model"),
     "search_assets": ("Searches the model libraries", "Searched the model libraries"),
     "get_scene_info": ("Reads the scene", "Read the scene"),
@@ -918,7 +923,7 @@ def _item_offer(f: Frame, n: int, item: dict, x, y, width) -> int:
             when = action.get("when", "")
             if (when == "loopcut_in" and not signed_in) or (when == "loopcut_out" and signed_in):
                 continue
-            if busy and action["do"] in {"continue_loopcut", "prompt", "retry_chatgpt"}:
+            if busy and action["do"] in {"continue_loopcut", "prompt", "retry_chatgpt", "retry_turn"}:
                 continue  # These start or fill the next turn; they wait for this one to end.
             primary = not buttons and action["do"] != "dismiss"
             buttons.append((f"item{n}.offer.a{i}", action["label"], T.BUTTON if primary else T.BUTTON_GHOST,
@@ -1856,16 +1861,17 @@ EXAMPLE_REQUESTS = (
 )
 
 
-SETUP_BOTH = "Best setup: both. ChatGPT runs the chat; Loopcut adds assets and cloud tools."
+SETUP_BOTH = "Best setup: your ChatGPT or Claude plan runs the chat; a Loopcut account adds assets and cloud tools."
 SETUP_TIPS = {"loopcut": "Free Loopcut account: asset search and cloud tools.\nIts Fast model also runs the agent.",
-              "chatgpt": "Runs the agent on your ChatGPT Plus or Pro plan,\nwith no charge from Loopcut."}
+              "chatgpt": "Runs the agent on your ChatGPT Plus or Pro plan,\nwith no charge from Loopcut.",
+              "claude": "Runs the agent on your Claude plan, through Claude Code.\nLoopcut installs Claude Code if it is missing."}
 
 
 def _setup_routes(f: Frame, x, cursor, width) -> int:
-    """All three routes stay reachable after a failed first message or browser sign-in."""
+    """Every route stays reachable after a failed first message or browser sign-in."""
     small = f.px(T.FONT_SIZE_SMALL)
     statuses = f.ui.get("sign_in") or {}
-    loopcut, chatgpt = statuses.get("loopcut", {}), statuses.get("chatgpt", {})
+    loopcut, chatgpt, claude = (statuses.get(route, {}) for route in ("loopcut", "chatgpt", "claude"))
     if loopcut.get("status") in {"starting", "waiting"}:
         text = (f"Approve code {loopcut.get('user_code', '')} in your browser."
                 if loopcut["status"] == "waiting" else "Contacting Loopcut…")
@@ -1886,21 +1892,32 @@ def _setup_routes(f: Frame, x, cursor, width) -> int:
         f.button("chat.signin.cancel", x + used + f.px(6), cursor, "Cancel", T.BUTTON_GHOST, T.TEXT,
                  ("sign_in_cancel", "chatgpt"))
         cursor += f.px(30)
+    elif claude.get("status") in {"installing", "waiting", "checking"}:
+        text = {"installing": "Installing Claude Code from claude.ai…", "checking": "Looking for Claude Code…"}.get(
+            claude["status"], "Checking the code…" if claude.get("code_sent") else
+            "Finish signing in to Claude Code in your browser. If its page shows a code, copy it and press Paste Code.")
+        cursor += f.paragraph("chat.signin.waiting", x, cursor, width, text, small, T.TEXT_MUTED) + f.px(6)
+        buttons = [("chat.signin.cancel", "Cancel", T.BUTTON_GHOST, T.TEXT, ("sign_in_cancel", "claude"))]
+        if claude["status"] == "waiting" and claude.get("url"):
+            buttons.insert(0, ("chat.signin.copy", "Copy Link", T.BUTTON_GHOST, T.TEXT, ("sign_in_copy", "claude")))
+            if not claude.get("code_sent"):
+                buttons.insert(1, ("chat.signin.code", "Paste Code", T.BUTTON_GHOST, T.TEXT, ("sign_in_code", None)))
+        cursor += _button_row(f, x, cursor, width, buttons) + f.px(6)
     else:
         cursor += f.paragraph("chat.signin.both", x, cursor, width, SETUP_BOTH, small, T.TEXT_MUTED) + f.px(6)
-        labels = (("loopcut", "Sign in to Loopcut"), ("chatgpt", "Sign in with ChatGPT"))
+        labels = (("loopcut", "Sign in to Loopcut"), ("chatgpt", "Sign in with ChatGPT"), ("claude", "Use Claude Code"))
         button_w = max(round(f.measure("ui", small, label)) for _, label in labels) + f.px(20)
-        stacked = 2 * button_w + f.px(8) > width
+        columns = max(1, min(len(labels), (width + f.px(8)) // (button_w + f.px(8))))
         button_w = min(button_w, width)
         for n, (route, label) in enumerate(labels):
-            left, y = (x, cursor + n * f.px(30)) if stacked else (x + n * (button_w + f.px(8)), cursor)
+            left, y = x + n % columns * (button_w + f.px(8)), cursor + n // columns * f.px(30)
             id = "chat.signin." + route
             f.rect(id, left, y, button_w, f.px(24), T.BUTTON_GHOST, f.px(T.RADIUS_SMALL), 1, T.CARD_BORDER)
             f.text(id + ".label", left + f.px(10), y + f.px(3),
                    _ellipsize(f, label, small, button_w - f.px(20)), small, T.TEXT)
             f.hit(id, left, y, button_w, f.px(24), ("sign_in", route), tip=SETUP_TIPS[route])
-        cursor += f.px(60 if stacked else 30)
-        for route, status in (("loopcut", loopcut), ("chatgpt", chatgpt)):
+        cursor += -(-len(labels) // columns) * f.px(30)
+        for route, status in (("loopcut", loopcut), ("chatgpt", chatgpt), ("claude", claude)):
             if status.get("error"):
                 cursor += f.paragraph("chat.signin." + route + ".error", x, cursor, width,
                                       status["error"], small, T.ERROR) + f.px(4)
@@ -1908,7 +1925,7 @@ def _setup_routes(f: Frame, x, cursor, width) -> int:
             f.button("chat.signin.another", x, cursor, "Use another ChatGPT account", T.BUTTON_GHOST, T.TEXT_MUTED,
                      ("sign_in_new", None))
             cursor += f.px(30)
-    if loopcut.get("url") or chatgpt.get("url"):
+    if loopcut.get("url") or chatgpt.get("url") or claude.get("url"):
         cursor += f.paragraph("chat.signin.browser", x, cursor, width,
                               "Browser did not open? Copy Link and paste it into your browser.", small, T.TEXT_FAINT)
     label = "or use your own key"
@@ -1927,6 +1944,8 @@ def _key_prompt(f: Frame, x, cursor, width) -> int:
     buttons = [("chat.key.add", f"Add your {provider} key", T.BUTTON, T.BUTTON_TEXT, ("own_key", None))]
     if f.ui.get("chatgpt_plan"):
         buttons.append(("chat.key.chatgpt", "Use ChatGPT plan", T.BUTTON_GHOST, T.TEXT, ("use_provider", "CHATGPT")))
+    if f.ui.get("claude_code"):
+        buttons.append(("chat.key.claude", "Use Claude Code", T.BUTTON_GHOST, T.TEXT, ("use_provider", "CLAUDE_CODE")))
     if f.ui.get("loopcut_signed_in"):
         buttons.append(("chat.key.loopcut", "Use Loopcut", T.BUTTON_GHOST, T.TEXT, ("use_provider", "LOOPCUT")))
     return cursor + _button_row(f, x, cursor, width, buttons) + f.px(6)
@@ -2802,9 +2821,10 @@ def model_button_label(model: str) -> str:
     return {"fast": "Fast", "pro": "Pro"}.get(model, model)
 
 
-def _rings(f: Frame, session: dict, right: int, y: int, height: int) -> None:
+def _rings(f: Frame, session: dict, right: int, y: int, height: int, clear: int = 0) -> None:
     """The two donuts at the footer's right: the request's context against the budget it is
-    compacted at, and what is left of the session's allowance. The tooltip has the numbers."""
+    compacted at, and what is left of the session's allowance. The tooltip has the numbers. None are drawn where they
+    would lie on the model button, which ends at `clear`: a long name on a narrow panel, while a turn's hint is out."""
     diameter, thickness, gap = f.px(14), f.px(3), f.px(6)
     usage, budget, account = session.get("usage") or {}, int(f.ui.get("context_budget") or 0), f.ui.get("account")
     notice, now = f.ui.get("allowance_notice"), f.ui.get("now")
@@ -2813,6 +2833,8 @@ def _rings(f: Frame, session: dict, right: int, y: int, height: int) -> None:
     rings = ring_shares(usage, budget, account, notice, now)
     total = len(rings) * diameter + (len(rings) - 1) * gap
     left, top = right - total, y + (height - diameter) // 2
+    if left < clear:
+        return
     for n, (id, share, color) in enumerate(rings):
         f.ring(f"input.ring.{id}", left + n * (diameter + gap), top, diameter, share, thickness, color)
     f.hit("input.rings", left - f.px(4), y, total + f.px(8), height, ("noop", None),
@@ -2903,7 +2925,7 @@ def _input(f: Frame, session: dict, top: int, model: str) -> None:
         if stop_w > 0:
             f.hit("input.stop", stop_x, button_y, stop_w, button_h, ("stop_turn", None), tip="Stop Loopcut")
     f.text("input.hint", hint_x, text_y, hint, small, T.TEXT_FAINT)
-    _rings(f, session, hint_x - f.px(16), button_y, button_h)
+    _rings(f, session, hint_x - f.px(16), button_y, button_h, inner_x + button_w)
     if credit_lines:
         credit_y = button_y - _credit_height(f, credit_lines)
         for k, line in enumerate(credit_lines):

@@ -133,7 +133,7 @@ def mark_shown(kind: str, key: str = "", now: float | None = None) -> None:
 # --- Cards --------------------------------------------------------------------------------------------------
 
 def _action(label: str, do: str, arg: str = "", when: str = "") -> dict:
-    """do: sign_in_loopcut | sign_in_chatgpt | web (arg: URL) | continue_loopcut | manage_chatgpt | retry_chatgpt |
+    """do: sign_in_loopcut | sign_in_chatgpt | connect_claude | retry_turn | web (arg: URL) | continue_loopcut | manage_chatgpt | retry_chatgpt |
     own_key | vendor_keys | prompt (arg: text for the input) | dismiss. when: "" | loopcut_in | loopcut_out (drawn only
     then, so a card answers a sign-in that happens while it shows)."""
     return {"label": label, "do": do, "arg": arg, "when": when}
@@ -263,6 +263,27 @@ def chatgpt_card(code: str) -> dict | None:
             "chatgpt", "ChatGPT is unavailable in this region",
             "Continue this request with Loopcut Fast. From here this chat goes through Loopcut's server.",
             keep_going)
+    return None
+
+
+def claude_card(ex) -> dict | None:
+    """The user's Claude Code stopped this turn: what it needs first, then Loopcut's models for the same chat."""
+    code = getattr(ex, "code", "")
+    keep_going = [_action("Continue on Loopcut Fast", "continue_loopcut", when="loopcut_in"),
+                  _action("Sign in to Loopcut (free)", "sign_in_loopcut", when="loopcut_out")]
+    if code == "claude_usage_limit":
+        reset = chatgpt_reset(ex.details)
+        when = f" It resets {state.reset_label(reset)}." if reset else ""
+        return state.item_offer("claude", "Your Claude usage limit is reached",
+                                f"{str(ex).rstrip('.')}.{when} {_loopcut_price()}",
+                                keep_going + [_action("Try again", "retry_turn")])
+    if code == "claude_signed_out":
+        return state.item_offer("claude", "Claude Code is signed out", "Sign in again to go on with this request.",
+                                [_action("Sign in to Claude Code", "connect_claude"), _action("Try again", "retry_turn"), *keep_going])
+    if code == "claude_not_installed":
+        return state.item_offer("claude", "Claude Code is not on this computer",
+                                "Loopcut can install it from Anthropic and open its sign-in.",
+                                [_action("Set up Claude Code", "connect_claude"), *keep_going])
     return None
 
 

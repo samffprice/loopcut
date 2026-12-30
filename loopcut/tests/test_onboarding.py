@@ -112,7 +112,7 @@ class OnboardingTest(unittest.TestCase):
         package = importlib.util.module_from_spec(spec)
         sys.modules[NAME] = package
         spec.loader.exec_module(package)
-        for name in ("onboarding", "account", "chatgpt_ui", "settings", "state", "cloud", "ui.host"):
+        for name in ("onboarding", "account", "chatgpt_ui", "claude_ui", "settings", "state", "cloud", "ui.host"):
             setattr(cls, name.replace("ui.", ""), importlib.import_module(NAME + "." + name))
 
     def setUp(self):
@@ -145,6 +145,13 @@ class OnboardingTest(unittest.TestCase):
         self.chatgpt_ui._cancel.clear()
         self.chatgpt_ui._checked.clear()
         self.chatgpt_ui._ready.update(status="idle", code="", account=(), model="", selected="", note="")
+        # Looked for and not on this computer. No test here may start the developer's own Claude Code.
+        self.claude_ui._state.update(stage="idle", error="", link="", code_sent=False, looking=False, usable=False,
+                                     found=None, account={}, models=[])
+        self.claude_ui._cancel.clear()
+        p = patch.object(self.claude_ui, "request_check")
+        self.claude_check = p.start()
+        self.addCleanup(p.stop)
         self.state.ui.clear()
         self.host._runtime.clear()
         self.prefs = types.SimpleNamespace(provider="LOOPCUT", first_message_sent=False, share_conversations=True,
@@ -512,7 +519,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertIn("● ● ● ○ ○", labels)
         self.assertIn("Recommended", labels)
         self.assertIn("Uses your ChatGPT Plus or Pro plan. Cloud tools still use credits.", labels)  # Never paid.
-        self.assertEqual(texts[:3], ["Sign in with ChatGPT", "Use Loopcut", "Add a key"])
+        self.assertEqual(texts[:4], ["Sign in with ChatGPT", "Install and sign in", "Use Loopcut", "Add a key"])
         self.assertIn("loopcut.onboarding_own_key", names)
         self.assertNotIn("Skip for now", texts)
         self.assertNotIn("loopcut.sign_in", names)
@@ -535,6 +542,144 @@ class OnboardingTest(unittest.TestCase):
         self.chatgpt_ui._state["status"] = "idle"
         with patch.object(self.onboarding, "_region_exists", return_value=True):
             self.assertIsNone(self.onboarding._refresh_popups())
+
+    # -------------------------------------------------------------- the Claude Code card
+
+    MODELS = [{"id": "default", "label": "Default (recommended)", "about": "", "resolved": "claude-opus-5-6", "efforts": ["low", "high"],
+               "listed": True},
+              {"id": "opus", "label": "Opus", "about": "", "resolved": "claude-opus-5-6", "efforts": ["low", "high"], "listed": True}]
+
+    def claude(self, **values):
+        """The model step with Claude Code in this state: its texts and the card's own operators."""
+        self.claude_ui._state.update({"stage": "idle", "error": "", "link": "", "code_sent": False, "looking": False,
+                                      "usable": False, "found": None, "account": {}, "models": [], **values})
+        splash = Splash()
+        with patch.object(self.account, "signed_in", return_value=True):
+            self.onboarding._draw_sign_in(splash, self.context)
+        labels = [r[1] for r in splash.records if r[0] == "label"]
+        return splash, labels, [(r[1].partition(".")[2], r[2]) for r in splash.operators() if "claude" in r[1]]
+
+    def found(self):
+        return self.claude_ui.claude_code.Installed(("claude",), "2.1.358")
+
+    def test_the_claude_code_card_has_one_button_for_what_is_missing(self):
+        _, labels, buttons = self.claude()
+        self.assertEqual(buttons, [("claude_connect", "Install and sign in")])
+        self.assertIn("Uses your Claude plan. Loopcut installs Claude Code for you.", labels, "an install is named before the press")
+        self.assertEqual(self.claude(found=self.found())[2], [("claude_connect", "Sign in")])
+        ready = {"found": self.found(), "usable": True, "account": {"loggedIn": True, "email": "you@example.com", "subscriptionType": "max"}}
+        _, labels, buttons = self.claude(**ready)
+        self.assertEqual(buttons, [("claude_connect", "Use Claude Code")], "who uses it in a terminal already only picks it")
+        self.assertIn("you@example.com  ·  Claude Max", labels)
+        self.claude_check.assert_called_with(once=True)
+
+    def test_the_claude_code_card_while_it_works(self):
+        self.assertEqual(self.claude(stage="installing")[2], [("claude_cancel", "Cancel")])
+        waiting = {"stage": "signing_in", "found": self.found(), "link": "https://claude.ai/x"}
+        self.assertEqual([text for _, text in self.claude(**waiting)[2]], ["Copy link", "Cancel", "Paste code"])
+        self.assertEqual([text for _, text in self.claude(**waiting, code_sent=True)[2]], ["Copy link", "Cancel"])
+        self.assertEqual(self.claude(looking=True)[2], [], "nothing to press while the first look runs")
+        _, labels, buttons = self.claude(found=self.found(), error="Claude Code did not finish signing in. Try again.")
+        self.assertEqual(buttons, [("claude_connect", "Try again")])
+        self.assertIn("Claude Code did not finish signing in. Try again.", labels)
+
+    def test_claude_code_chosen_shows_its_models_and_continues(self):
+        self.prefs.provider, self.prefs.model = "CLAUDE_CODE", "default"
+        splash, _, buttons = self.claude(found=self.found(), usable=True, models=self.MODELS)
+        self.assertEqual(buttons, [])
+        self.assertIn(("menu", "LOOPCUT_MT_models"), splash.records)
+        go = next(r[3] for r in splash.operators() if r[2] == "Continue")
+        self.assertEqual((go.step, go.provider, go.save), ("privacy", "CLAUDE_CODE", True))
+        with patch.object(self.onboarding.config, "load"):
+            for usable, connected in ((True, True), (None, True), (False, False)):  # None: not looked for yet, as it was left.
+                self.claude_ui._state["usable"] = usable
+                self.assertIs(self.onboarding._connected(), connected)
+
+    def test_a_claude_connect_redraws_the_open_setup(self):
+        self.onboarding._state["step"] = "connect"
+        self.claude()
+        before = self.onboarding._signature()
+        self.claude_ui._state.update(stage="installing")
+        self.assertNotEqual(self.onboarding._signature(), before)
+        self.onboarding._popups.add(Mock())
+        with patch.object(self.onboarding, "_region_exists", return_value=True):
+            self.assertEqual(self.onboarding._refresh_popups(), self.onboarding._REFRESH_SECONDS)
+
+    def connect(self, installed=None, signed_in: bool = False, sign_in=None, **options):
+        """claude_ui.connect with claude_code's steps replaced, its worker run here; the calls it made."""
+        ui, calls = self.claude_ui, []
+        code = ui.claude_code
+
+        class SignIn:
+            def __init__(self, claude, method, on_link, cancelled):
+                calls.append(("sign in", method))
+                on_link("https://claude.ai/x")
+
+            def run(self):
+                calls.append(("link shown", ui.status()["url"]))
+                if sign_in:
+                    sign_in()
+
+        def install(cancelled):
+            calls.append(("install", ui.status()["status"]))
+            return self.found()
+        account = lambda claude: {"loggedIn": signed_in or any(c[0] == "link shown" for c in calls), "subscriptionType": "max"}  # noqa: E731
+        app = types.SimpleNamespace(check=lambda claude, cancelled: {"signed_in": True, "models": self.MODELS})
+        with patch.object(code, "installed", return_value=installed), patch.object(code, "install", side_effect=install), \
+                patch.object(code, "auth_status", side_effect=account), patch.object(code, "SignIn", SignIn), \
+                patch.dict(sys.modules, {NAME + ".claude_app": app}), patch.object(ui.mainthread, "run_on_main", lambda fn: fn()), \
+                patch.object(ui.threading, "Thread", lambda target, args=(), **_: types.SimpleNamespace(start=lambda: target(*args))), \
+                patch.object(sys.modules[NAME], "claude_app", app, create=True):
+            self.assertTrue(ui.connect(**options))
+        return calls
+
+    def test_one_press_installs_signs_in_and_makes_it_the_model(self):
+        self.assertEqual(self.connect(), [("install", "installing"), ("sign in", "claudeai"), ("link shown", "https://claude.ai/x")])
+        self.assertEqual(self.prefs.provider, "CLAUDE_CODE")
+        self.assertTrue(self.claude_ui.is_ready())
+        self.assertEqual(self.claude_ui.status(), {"status": "idle", "error": "", "url": "", "code_sent": False})
+        self.assertEqual(self.claude_ui.models(), self.MODELS)
+        self.fake.ops.wm.save_userpref.assert_called()
+
+    def test_who_is_signed_in_already_is_not_asked_again(self):
+        self.assertEqual(self.connect(installed=self.found(), signed_in=True), [])
+        self.assertEqual(self.prefs.provider, "CLAUDE_CODE")
+        self.assertEqual(self.connect(installed=self.found(), signed_in=True, method="console", another=True)[0], ("sign in", "console"))
+
+    def test_a_failed_or_cancelled_connect_changes_no_provider(self):
+        error = self.claude_ui.claude_code.ClaudeCodeError
+
+        def fail():
+            raise error("Claude Code did not finish signing in. Try again.", "sign_in_failed")
+
+        def cancel():
+            self.claude_ui.cancel()
+            raise error("Cancelled.", "cancelled")
+        self.connect(installed=self.found(), sign_in=fail)
+        self.assertEqual((self.prefs.provider, self.claude_ui.status()["error"]),
+                         ("LOOPCUT", "Claude Code did not finish signing in. Try again."))
+        self.connect(installed=self.found(), sign_in=cancel)
+        self.assertEqual((self.prefs.provider, self.claude_ui.status()["status"], self.claude_ui.status()["error"]), ("LOOPCUT", "idle", ""))
+
+    def test_the_pasted_code_goes_to_the_sign_in_that_waits(self):
+        ui = self.claude_ui
+        self.assertIn("No Claude Code sign-in", ui.paste_code("abc123#x"))
+        ui._state["stage"] = "signing_in"
+        waiting = Mock(code_sent=False, **{"send_code.return_value": True})
+        with patch.object(ui, "_sign_in", waiting):
+            self.assertIn("Copy the code", ui.paste_code("not a code"))
+            waiting.send_code.assert_not_called()
+            self.assertEqual(ui.paste_code("abc123#x"), "")
+        self.assertTrue(ui.status()["code_sent"])
+
+    def test_leaving_the_step_or_adding_a_key_stops_a_claude_connect(self):
+        on = self.onboarding
+        on._state["step"] = "connect"
+        operator = on.LOOPCUT_OT_onboarding_step()
+        operator.step, operator.save, operator.provider, operator.skip = "how", False, "CURRENT", False
+        with patch.object(self.claude_ui, "cancel") as cancel, patch.object(on, "_go"):
+            operator.execute(self.context)
+        cancel.assert_called_once_with()
 
     def test_loopcut_sign_in_selects_provider_saves_and_advances(self):
         self.prefs.provider = "OPENAI"  # Chosen, but with no key: nothing that works to keep.
@@ -1026,7 +1171,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(ui["service_policy"], self.cloud.cloud_account.DEFAULTS)
         self.assertTrue(ui["service_signed_in"])
         self.assertEqual(ui["project_override"], "inherit")
-        self.assertEqual(set(ui["sign_in"]), {"loopcut", "chatgpt"})
+        self.assertEqual(set(ui["sign_in"]), {"loopcut", "chatgpt", "claude"})
         self.assertFalse(ui["hints_dismissed"])
         self.assertIn("update", ui)
         self.assertIn("cloud_jobs", ui)
@@ -2180,9 +2325,10 @@ class OnboardingTest(unittest.TestCase):
                          "Any OpenAI-compatible provider, or a local model.",
                          "Nothing to set up. Chat comes out of your monthly credits."):
                 self.assertIn(line, labels)
-            self.assertEqual(labels.count("chat: 0 credits"), 2)
-            self.assertEqual(texts, ["Sign in", "Add key", "Use it", "← Back", "Skip for now"])
-            self.assertEqual([r[1] for r in splash.operators()][:2], ["loopcut.chatgpt_sign_in", "loopcut.onboarding_own_key"])
+            self.assertEqual(labels.count("chat: 0 credits"), 3)
+            self.assertEqual(texts, ["Sign in", "Install and sign in", "Add key", "Use it", "← Back", "Skip for now"])
+            self.assertEqual([r[1] for r in splash.operators()][:3], ["loopcut.chatgpt_sign_in", "loopcut.claude_connect",
+                                                                      "loopcut.onboarding_own_key"])
             self.assertTrue(all(r[4].enabled for r in splash.operators()))
             self.press_step(splash, "← Back")
             self.assertEqual(on._state["step"], "showcase")
@@ -2221,7 +2367,7 @@ class OnboardingTest(unittest.TestCase):
         with self.credits_arm():
             splash, _, _ = self.arm_screen("connect", styled=True)
             tags = [r for r in splash.records if r[0] == "label" and r[1] == "chat: 0 credits"]
-            self.assertEqual([r[2] for r in tags], [tuple(self.onboarding.SUCCESS)] * 2)
+            self.assertEqual([r[2] for r in tags], [tuple(self.onboarding.SUCCESS)] * 3)
             self.prefs.provider = "LOOPCUT"
             with patch.object(self.onboarding, "_connected", return_value=True):
                 splash, labels, _ = self.arm_screen("done")

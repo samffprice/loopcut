@@ -71,6 +71,7 @@ class MergeReadonlyNamesTest(unittest.TestCase):
             all_ids=self.ids, batch_remove=mock.Mock(side_effect=self.remove),
             meshes={}, collections=types.SimpleNamespace(new=mock.Mock()))
         self.bpy.path = types.SimpleNamespace(abspath=os.path.abspath)
+        self.bpy.context = object()
         patch = mock.patch.dict(sys.modules, bpy=self.bpy)
         patch.start()
         self.addCleanup(patch.stop)
@@ -99,9 +100,12 @@ class MergeReadonlyNamesTest(unittest.TestCase):
         local = FakeID(self.ids)
         holder = types.SimpleNamespace(data=original)
         original.references.append((holder, "data"))
+        tree = mock.Mock()
 
-        merge._drop_weak_references("/tmp/result.blend")
+        with mock.patch.object(FakeID, "node_tree", tree, create=True):
+            merge._drop_weak_references("/tmp/result.blend")
 
+        tree.interface_update.assert_called_once_with(self.bpy.context)  # Else its hidden inputs show, and read as an edit.
         self.assertIsNot(holder.data, original)
         self.assertEqual(holder.data.name, "data")
         self.assertIsNone(holder.data.library_weak_reference)

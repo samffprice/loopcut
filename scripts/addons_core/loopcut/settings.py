@@ -51,6 +51,10 @@ PROVIDERS = (
     ("KIMI", "Kimi Code (your membership)", "https://api.kimi.ai/coding/v1", "kimi-for-coding",
      "Paste the API key from your Kimi Code console; it uses your own membership quota, and Kimi's rules apply to "
      "your account. In China use Custom with https://api.kimi.com/coding/v1."),
+    ("CLAUDE_CODE", "Claude Code (your Claude plan)", config.CLAUDE_CODE_BASE_URL, config.CLAUDE_CODE_MODEL,
+     "Runs on Claude Code on this computer, signed in with your own Claude plan or Anthropic account; its limits and "
+     "billing are Anthropic's. Claude works in a folder of its own with Blender's command line, then brings the result "
+     "into the scene you have open."),
 )
 _BY_ID = {p[0]: p for p in PROVIDERS}
 _models: list[str] = []  # Filled by "Fetch models"; not saved.
@@ -63,6 +67,7 @@ PLAN_MODELS_TTL = 600.0
 CHATGPT_EFFORTS = (("low", "Low", "Fastest"), ("medium", "Medium", ""), ("high", "High", ""),
                    ("xhigh", "Extra High", "Slower; more careful work"),
                    ("max", "Max", "Slowest; the most careful work, on the models that offer it"))
+CLAUDE_EFFORTS = (("default", "Default", "What Claude Code uses for the model"),) + CHATGPT_EFFORTS
 # What the menu offers for a model whose /models row lists no levels: max only where a row lists it.
 _UNLISTED_EFFORTS = ("low", "medium", "high", "xhigh")
 PLAN_MODELS_FAILED = "Couldn't load your plan's models"
@@ -238,6 +243,10 @@ def _provider_changed(self, context) -> None:
         self.base_url, self.model = base_url, model
     _models.clear()
     _changed()
+    if self.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        claude_ui.settle_model(self)
+        claude_ui.request_check(once=True)
     from . import own_key_ui
     own_key_ui.request()
 
@@ -341,6 +350,8 @@ class LoopcutPreferences(bpy.types.AddonPreferences):
     # The ChatGPT plan's own (config.CHATGPT_PLAN_EFFORTS): high by default, as in the evals, and xhigh too.
     chatgpt_effort: bpy.props.EnumProperty(
         name="Reasoning", items=list(CHATGPT_EFFORTS), default=config.CHATGPT_PLAN_EFFORT, update=_changed)
+    claude_effort: bpy.props.EnumProperty(name="Reasoning", items=list(CLAUDE_EFFORTS), default=config.CLAUDE_CODE_EFFORT,
+                                         update=_changed)
     auto_run: bpy.props.BoolProperty(
         name="Run without asking", default=False, update=_changed,
         description="Run code and file changes without the Run / Reject step. Renders and bakes still ask, and "
@@ -482,6 +493,9 @@ class LoopcutPreferences(bpy.types.AddonPreferences):
         elif self.provider == "CHATGPT":
             from . import chatgpt_ui
             chatgpt_ui.draw(column.column(align=True), self)
+        elif self.provider == "CLAUDE_CODE":
+            from . import claude_ui
+            claude_ui.draw(column.column(align=True), self)
         else:
             if self.provider == "CUSTOM":
                 column.prop(self, "base_url")
@@ -511,13 +525,14 @@ class LoopcutPreferences(bpy.types.AddonPreferences):
         split = layout.split(factor=0.5)
         agent = split.box()
         agent.label(text="Agent", icon="PLAY")
-        chatgpt = self.provider == "CHATGPT"
-        agent.column().prop(self, "chatgpt_effort" if chatgpt else "reasoning_effort")
+        plan = self.provider in ("CHATGPT", "CLAUDE_CODE")
+        agent.column().prop(self, {"CHATGPT": "chatgpt_effort", "CLAUDE_CODE": "claude_effort"}.get(
+            self.provider, "reasoning_effort"))
         flags = agent.column()
         flags.use_property_split = False  # A checkbox reads best with its whole label beside it.
         flags.prop(self, "auto_run")
         flags.prop(self, "auto_look")
-        if not chatgpt:  # On the ChatGPT plan one agent does the whole job (config.load_roles).
+        if not plan:  # On the ChatGPT plan and Claude Code one agent does the whole job (config.load_roles).
             row = flags.row()
             row.enabled = self.provider == "LOOPCUT"
             row.prop(self, "orchestrate")
@@ -635,6 +650,10 @@ class LOOPCUT_OT_fetch_models(bpy.types.Operator):
 
     def execute(self, context):
         prefs = preferences()
+        if prefs is not None and prefs.provider == "CLAUDE_CODE":
+            from . import claude_ui
+            claude_ui.request_check()
+            return {"FINISHED"}
         if prefs is not None and prefs.provider == "CHATGPT":
             try:
                 found = [m["slug"] for m in chatgpt_auth.list_models()]
@@ -723,6 +742,11 @@ def draw_connections(layout, prefs) -> None:
         else:
             column.label(text="ChatGPT Plus or Pro runs the agent, with no charge from Loopcut.")
             column.operator("loopcut.chatgpt_sign_in", text="Sign in with ChatGPT")
+    if prefs.provider != "CLAUDE_CODE":
+        from . import claude_ui
+        column = box.column(align=True)
+        column.label(text="Claude Code", icon="CONSOLE")
+        claude_ui.draw(column, prefs)
     if prefs.provider != "LOOPCUT":
         column = box.column(align=True)
         column.label(text="Loopcut account", icon_value=account.mark_icon())
@@ -763,6 +787,11 @@ class LOOPCUT_MT_models(bpy.types.Menu):
     bl_label = "Models"
 
     def draw(self, context):
+        prefs = preferences()
+        if prefs is not None and prefs.provider == "CLAUDE_CODE":
+            for model, label, note, _ in model_options():
+                self.layout.operator("loopcut.pick_model", text=f"{label}   —   {note}" if note else label).model = model
+            return
         for name in listed_models():
             self.layout.operator("loopcut.pick_model", text=name).model = name
 
@@ -841,6 +870,13 @@ def model_options() -> list[tuple[str, str, str, bool]]:
         if prefs.model and prefs.model not in [slug for slug, _ in rows]:
             rows.insert(0, (prefs.model, prefs.model))
         return [(slug, label, "", slug == prefs.model) for slug, label in rows]
+    if prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        current = claude_ui.model_row(prefs.model) or {"id": prefs.model, "label": claude_model_text(prefs.model)}
+        rows = [row for row in claude_ui.models() if row["listed"] or row is current]
+        if current not in rows:
+            rows.insert(0, current)
+        return [(row["id"], row["label"], "", row is current) for row in rows]
     names = listed_models(prefs.provider)
     if prefs.model and prefs.model not in names:
         names.insert(0, prefs.model)
@@ -882,6 +918,9 @@ def _fetch_plan_models(account: tuple) -> None:
 def model_menu_note() -> str:
     """One muted line under the panel's models on the ChatGPT plan: the plan's list is loading or could not load."""
     prefs = preferences()
+    if prefs is not None and prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        return "" if claude_ui.models() else "Asking Claude Code for its models…" if claude_ui.busy() else ""
     if prefs is None or prefs.provider != "CHATGPT":
         return ""
     if _plan_models["failed"]:
@@ -902,9 +941,13 @@ def plan_efforts(model: str) -> list[str]:
 
 
 def effort_options() -> list[tuple[str, str, bool, str]]:
-    """(id, label, current, tooltip) for the "Reasoning" rows of the panel's model menu: the ChatGPT plan only, and
-    only the efforts the chosen model takes. The tooltip is the /models row's description of that level, else ours."""
+    """(id, label, current, tooltip) for the "Reasoning" rows of the panel's model menu: the ChatGPT plan and Claude Code
+    only, and only the efforts the chosen model takes. The tooltip is the /models row's description of that level, else ours."""
     prefs = preferences()
+    if prefs is not None and prefs.provider == "CLAUDE_CODE":
+        allowed = claude_efforts(prefs.model)
+        return [(effort, label, effort == prefs.claude_effort, tip) for effort, label, tip in CLAUDE_EFFORTS
+                if allowed and effort in ("default", *allowed)]
     if prefs is None or prefs.provider != "CHATGPT":
         return []
     allowed, notes = plan_efforts(prefs.model), _plan_row(prefs.model).get("effort_notes") or {}
@@ -912,9 +955,30 @@ def effort_options() -> list[tuple[str, str, bool, str]]:
             for effort, label, tip in CHATGPT_EFFORTS if effort in allowed]
 
 
+def claude_efforts(model: str) -> list[str]:
+    """The efforts Claude Code lists for `model`; all of them until it was asked."""
+    from . import claude_ui
+    row = claude_ui.model_row(model)
+    return row["efforts"] if row else list(config.CLAUDE_CODE_EFFORTS)
+
+
+def _claude_effort(prefs) -> str:
+    """What a turn asks Claude Code for: "" leaves it to Claude Code, as for a model that takes no such level."""
+    return prefs.claude_effort if prefs.claude_effort in claude_efforts(prefs.model) else ""
+
+
+def claude_model_text(model: str) -> str:
+    """A Claude Code model as its menus show it: "Default (Opus 5.6)"."""
+    from . import claude_ui
+    name = claude_ui.model_name(model)
+    return (f"Default ({name})" if name else "Default") if model == config.CLAUDE_CODE_OWN else name
+
+
 def choose_effort(effort: str) -> None:
-    """The panel's model menu picked a reasoning effort for the ChatGPT plan."""
+    """The panel's model menu picked a reasoning effort for the ChatGPT plan or Claude Code."""
     prefs = preferences()
+    if prefs is not None and prefs.provider == "CLAUDE_CODE" and effort in ("default", *config.CLAUDE_CODE_EFFORTS):
+        prefs.claude_effort = effort
     if prefs is not None and prefs.provider == "CHATGPT" and effort in config.CHATGPT_PLAN_EFFORTS:
         prefs.chatgpt_effort = effort
 
@@ -965,6 +1029,10 @@ def model_label(model_id: str) -> str:
         return label if label.startswith("Loopcut") else f"Loopcut {label}"
     if on_chatgpt_plan():  # The route shows too: signed in with ChatGPT.
         return f"ChatGPT · {model_id}"
+    if prefs is not None and prefs.provider == "CLAUDE_CODE":
+        from . import claude_ui
+        name = claude_ui.model_name(model_id)
+        return f"Claude {name.removeprefix('Claude ')}" if name else "Claude Code"  # Short: the footer is narrow.
     return model_id
 
 
@@ -984,6 +1052,8 @@ def route_label() -> str:
         return "your ChatGPT plan"
     if prefs is not None and prefs.provider == "LOOPCUT":
         return "your Loopcut account"
+    if prefs is not None and prefs.provider == "CLAUDE_CODE":
+        return "your Claude Code"
     return provider_label(prefs.provider) if prefs is not None else "your own provider"
 
 
@@ -1020,7 +1090,8 @@ def values() -> dict[str, str]:
     if prefs is None:
         return {}
     found = {
-        "LOOPCUT_REASONING_EFFORT": _plan_effort(prefs) if prefs.provider == "CHATGPT" else prefs.reasoning_effort,
+        "LOOPCUT_REASONING_EFFORT": (_plan_effort(prefs) if prefs.provider == "CHATGPT" else _claude_effort(prefs)
+                                     if prefs.provider == "CLAUDE_CODE" else prefs.reasoning_effort),
         "LOOPCUT_AUTO_RUN": "true" if prefs.auto_run else "false",
         "LOOPCUT_AUTO_LOOK": "true" if prefs.auto_look else "false",
         "LOOPCUT_ORCHESTRATE": "true" if prefs.orchestrate else "false",
@@ -1045,6 +1116,12 @@ def values() -> dict[str, str]:
             found.update({"LOOPCUT_BASE_URL": chatgpt_auth.CHATGPT_PLAN_BASE_URL,
                           "LOOPCUT_MODEL": prefs.model or config.CHATGPT_PLAN_MODEL,
                           "LOOPCUT_API_KEY": chatgpt_auth.PLACEHOLDER_KEY})
+        return found
+    if prefs.provider == "CLAUDE_CODE":  # No key either. Until it was looked for, a turn finds out itself.
+        from . import claude_ui
+        if claude_ui.usable() is not False:
+            found.update({"LOOPCUT_BASE_URL": config.CLAUDE_CODE_BASE_URL, "LOOPCUT_MODEL": prefs.model or config.CLAUDE_CODE_MODEL,
+                          "LOOPCUT_API_KEY": config.CLAUDE_CODE_KEY})
         return found
     base_url = prefs.base_url.rstrip("/")
     key = credentials.api_key(base_url) if base_url else ""
@@ -1121,16 +1198,18 @@ _CLASSES = (LoopcutPreferences, LOOPCUT_OT_storage_cleanup, LOOPCUT_OT_fetch_mod
 
 
 def register() -> None:
-    from . import chatgpt_ui, own_key_ui
+    from . import chatgpt_ui, claude_ui, own_key_ui
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     chatgpt_ui.register()
+    claude_ui.register()
     own_key_ui.register()
 
 
 def unregister() -> None:
-    from . import chatgpt_ui, own_key_ui
+    from . import chatgpt_ui, claude_ui, own_key_ui
     own_key_ui.unregister()
+    claude_ui.unregister()
     chatgpt_ui.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

@@ -88,6 +88,22 @@ def chatgpt_plan(base_url: str) -> bool:
     return (base_url or "").rstrip("/") == "chatgpt-plan" or (base_url or "").startswith("chatgpt-plan:")
 
 
+# The "Claude Code" provider: turns are run by the user's own Claude Code (claude_app.py), signed in by its own sign-in
+# (claude_code.py), so there is no endpoint or key here: this pseudo base URL only selects it. The single agent in its
+# workspace, as on the ChatGPT plan. Loopcut starts it on Opus 5.6 at high effort; CLAUDE_CODE_OWN leaves either choice to
+# Claude Code, and is what an account without that model gets (claude_ui.settle_model).
+CLAUDE_CODE_BASE_URL = "claude-code://local"
+CLAUDE_CODE_KEY = "claude-code"
+CLAUDE_CODE_MODEL = "claude-opus-5-6"
+CLAUDE_CODE_EFFORT = "high"
+CLAUDE_CODE_OWN = "default"
+CLAUDE_CODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort.
+
+
+def claude_code(base_url: str) -> bool:
+    return (base_url or "").rstrip("/") == "claude-code" or (base_url or "").startswith("claude-code:")
+
+
 # The "Anthropic" provider: this pseudo base URL sends requests to Anthropic's Messages API (https:// plus the
 # rest, /messages) with the user's own key, through anthropic_messages.py rather than chat completions; see
 # llm.stream_chat. Not https://api.anthropic.com/v1 itself, which stays free for the Custom provider (Anthropic's
@@ -392,7 +408,7 @@ def stall_seconds() -> int:
 
 
 def _check_base_url(base_url: str, key: str) -> None:
-    if base_url == CHATGPT_PLAN_BASE_URL or anthropic(base_url):  # anthropic:// is always sent as https.
+    if base_url in (CHATGPT_PLAN_BASE_URL, CLAUDE_CODE_BASE_URL) or anthropic(base_url):  # anthropic:// is sent as https.
         return
     if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
         raise ConfigError(f"{key} must be https (http is allowed only for 127.0.0.1)")
@@ -414,6 +430,8 @@ def load() -> Config:
     model = get("LOOPCUT_MODEL")
     if chatgpt_plan(base_url):
         base_url, api_key, model = CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_KEY, model or CHATGPT_PLAN_MODEL
+    elif claude_code(base_url):
+        base_url, api_key, model = CLAUDE_CODE_BASE_URL, CLAUDE_CODE_KEY, model or CLAUDE_CODE_MODEL
     missing = [k for k, v in (("LOOPCUT_API_KEY", api_key), ("LOOPCUT_BASE_URL", base_url),
                               ("LOOPCUT_MODEL", model)) if not v]
     # Codex runs its own model calls under its own sign-in (codex_app.py): no key or URL needed then.
@@ -442,7 +460,8 @@ def load() -> Config:
         api_key=api_key,
         base_url=base_url,
         model=model,
-        reasoning_effort=get("LOOPCUT_REASONING_EFFORT", CHATGPT_PLAN_EFFORT if chatgpt_plan(base_url) else "medium"),
+        reasoning_effort=get("LOOPCUT_REASONING_EFFORT", CHATGPT_PLAN_EFFORT if chatgpt_plan(base_url) else
+                             ("" if model != CLAUDE_CODE_MODEL else CLAUDE_CODE_EFFORT) if claude_code(base_url) else "medium"),
         # Model-written code only runs unprompted if the user opts in.
         auto_run=_as_bool(get("LOOPCUT_AUTO_RUN", "false"), "LOOPCUT_AUTO_RUN"),
         auto_look=_as_bool(get("LOOPCUT_AUTO_LOOK", "true"), "LOOPCUT_AUTO_LOOK"),
@@ -484,6 +503,8 @@ def _role(base: Config, get, prefix: str, service_model: str = "") -> Config:
     base_url = (get(prefix + "BASE_URL") or base.base_url).rstrip("/")
     if chatgpt_plan(base_url):
         base_url = CHATGPT_PLAN_BASE_URL
+    elif claude_code(base_url):
+        base_url = CLAUDE_CODE_BASE_URL
     _check_base_url(base_url, prefix + "BASE_URL")
     model = get(prefix + "MODEL") or (service_model if service_model and on_service(base_url) else base.model)
     max_output_tokens = _whole(get, prefix + "MAX_OUTPUT_TOKENS", base.max_output_tokens, 1, MAX_OUTPUT_TOKENS_CEILING)
@@ -577,7 +598,7 @@ def load_roles() -> Roles:
     """load() per role: LOOPCUT_ORCH_* and LOOPCUT_WORKER_* override the LOOPCUT_* values, and
     LOOPCUT_ROUTER_* the worker's (LOOPCUT_ROUTER=off: no router). Workers default on only when both
     roles use the gateway; the router defaults on only on its own gateway URL. Main thread, like load(). Keep
-    mode per role is agent._turn_roles' business. On the ChatGPT plan: the single agent in its workspace,
+    mode per role is agent._turn_roles' business. On the ChatGPT plan and Claude Code: the single agent in its workspace,
     never workers or the router, and no craft notes unless LOOPCUT_SINGLE_CRAFT asks for them.
 
     With both roles on Loopcut's own gateway (SERVICE_BASE_URL, never a LOOPCUT_SERVICE_URLS stand-in) the
@@ -586,7 +607,7 @@ def load_roles() -> Roles:
     today. Read per turn (agent._configure): a manifest refreshed mid-turn applies from the next one."""
     base = load()
     _, get = _getter()
-    plan = chatgpt_plan(base.base_url)
+    plan = chatgpt_plan(base.base_url) or claude_code(base.base_url)
     worker = _role(base, get, "LOOPCUT_WORKER_", SERVICE_WORKER_MODEL)
     orchestrator = _role(base, get, "LOOPCUT_ORCH_")
     hosted = not plan and SERVICE_BASE_URL == orchestrator.base_url == worker.base_url

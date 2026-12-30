@@ -389,9 +389,12 @@ def provider_of(source: str) -> str:
 def turn_start(cfg) -> dict:
     """Main thread, as a turn starts: what ran it. Never raises."""
     try:
-        from . import cloud
+        from . import cloud, config
         provider = provider_of(cloud.model_source())
-        return {"provider": provider, "model": getattr(cfg, "model", "") or ""}
+        model = getattr(cfg, "model", "") or ""
+        if config.claude_code(getattr(cfg, "base_url", "")):  # Its aliases (default, opus) name no model by themselves.
+            model = "claude-code-" + model.removeprefix("claude-")
+        return {"provider": provider, "model": model}
     except Exception:
         return {}
 

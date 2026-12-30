@@ -288,7 +288,7 @@ def _run_sign_in(resume_only: bool = False, cancel=None) -> None:
 def _own_route_works(prefs) -> bool:
     """A provider of the user's own (their key, or a local model) that loads: kept over a new sign-in."""
     if prefs.provider in ("LOOPCUT", "CHATGPT"):
-        return False
+        return False  # Claude Code counts as the user's own: signing in to Loopcut must not take it away.
     try:
         config.load()
     except config.ConfigError:

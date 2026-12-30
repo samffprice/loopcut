@@ -284,16 +284,18 @@ def _shims(ws: Path) -> None:
     bin_dir = _own(ws) / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     binary, python = _binary(), _python()
-    if os.name == "nt":
+    posix = {"blender": f'#!/bin/sh\nexec "{binary}" --factory-startup --python-exit-code 1 --python "{SHAPE_KEY_GUARD}" --python "{OP_NOTES}" --python "{RENDER_PATH_GUARD}" "$@"\n',
+             "python3": f'#!/bin/sh\nexec "{python}" "$@"\n', "python": f'#!/bin/sh\nexec "{python}" "$@"\n'}
+    if os.name == "nt":  # cmd.exe and PowerShell run the .cmd files; Git Bash (Claude Code's shell) only the others.
         shims = {"blender.cmd": f'@"{binary}" --factory-startup --python-exit-code 1 --python "{SHAPE_KEY_GUARD}" --python "{OP_NOTES}" --python "{RENDER_PATH_GUARD}" %*\r\n',
-                 "python3.cmd": f'@"{python}" %*\r\n', "python.cmd": f'@"{python}" %*\r\n'}
+                 "python3.cmd": f'@"{python}" %*\r\n', "python.cmd": f'@"{python}" %*\r\n',
+                 **{name: text.replace("\\", "/") for name, text in posix.items()}}
     else:
-        shims = {"blender": f'#!/bin/sh\nexec "{binary}" --factory-startup --python-exit-code 1 --python "{SHAPE_KEY_GUARD}" --python "{OP_NOTES}" --python "{RENDER_PATH_GUARD}" "$@"\n',
-                 "python3": f'#!/bin/sh\nexec "{python}" "$@"\n', "python": f'#!/bin/sh\nexec "{python}" "$@"\n'}
+        shims = posix
     for name, text in shims.items():
-        path = bin_dir / name
-        if not path.is_file() or path.read_text(encoding="utf-8") != text:
-            path.write_text(text, encoding="utf-8")
+        path, data = bin_dir / name, text.encode("utf-8")  # Bytes: sh does not read \r\n.
+        if not path.is_file() or path.read_bytes() != data:
+            path.write_bytes(data)
             path.chmod(0o755)
 
 

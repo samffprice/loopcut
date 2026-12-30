@@ -385,6 +385,9 @@ def in_process_refusal(idname: str) -> str:
     if spec is agent.WORKSPACE_SPEC or spec is agent.CODEX_SPEC:
         way = ("Render in a background Blender instead: snapshot_scene, then run_blender with a script that "
                "renders source.blend; Stop ends it.")
+    elif spec is agent.CLAUDE_SPEC:
+        way = ("Render in a background Blender instead: snapshot_scene, then blender -b source.blend --python with a "
+               "script that renders it, in your shell; Stop ends it.")
     else:
         way = ("Use see_render with render=true for a still to look at, or render_job to write stills or "
                "animations to disk.")

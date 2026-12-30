@@ -425,11 +425,76 @@ class SettingsTest(unittest.TestCase):
     def test_providers_keep_their_stored_order_with_new_ones_appended(self):
         """Blender saves an enum by its item's position: a row inserted anywhere but the end would turn every saved
         provider after it into the next one."""
-        order = ["LOOPCUT", "META", "OPENAI", "OPENROUTER", "OLLAMA", "CUSTOM", "CHATGPT", "ANTHROPIC", "GEMINI", "KIMI"]
+        order = ["LOOPCUT", "META", "OPENAI", "OPENROUTER", "OLLAMA", "CUSTOM", "CHATGPT", "ANTHROPIC", "GEMINI", "KIMI",
+                 "CLAUDE_CODE"]
         self.assertEqual([p[0] for p in self.settings.PROVIDERS], order,
                          "appended, so the stored enum values of the others stay what they were")
         items = type(self.prefs).__annotations__["provider"].options["items"]
         self.assertEqual([item[0] for item in items], order)
+
+    def claude(self, **values):
+        claude_ui = importlib.import_module(NAME + ".claude_ui")
+        row = {"about": "", "resolved": "claude-opus-5-6", "efforts": ["low", "medium", "high"], "listed": True}
+        state = {"usable": True, "models": [
+            {**row, "id": "default", "label": "Default (recommended)"}, {**row, "id": "opus", "label": "Opus"},
+            {**row, "id": "haiku", "label": "Haiku", "resolved": "claude-haiku-5-5", "efforts": []},
+            {**row, "id": "claude-opus-4-5", "label": "Opus 4.5", "resolved": "claude-opus-4-5", "listed": False}], **values}
+        patches = (patch.dict(claude_ui._state, state), patch.object(claude_ui, "request_check"),
+                   patch.object(self.settings, "preferences", return_value=self.prefs))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.prefs.provider, self.prefs.model, self.prefs.claude_effort = "CLAUDE_CODE", "default", "default"
+        return claude_ui
+
+    def test_claude_codes_models_and_efforts_are_its_own(self):
+        claude_ui = self.claude()
+        self.assertEqual([option[:2] for option in self.settings.model_options()],
+                         [("default", "Default (recommended)"), ("opus", "Opus"), ("haiku", "Haiku")], "older ones only while chosen")
+        self.assertEqual(self.settings.claude_model_text("default"), "Default (Opus)")
+        self.assertEqual([self.settings.model_label(m) for m in ("default", "haiku")], ["Claude Opus", "Claude Haiku"])
+        self.assertEqual([option[0] for option in self.settings.effort_options()], ["default", "low", "medium", "high"])
+        self.prefs.model = "claude-opus-4-5"
+        self.assertIn("claude-opus-4-5", [option[0] for option in self.settings.model_options()])
+        self.prefs.model = "haiku"
+        self.assertEqual(self.settings.effort_options(), [], "it has no such levels")
+        claude_ui.models().clear()
+        self.assertEqual(self.settings.model_label("default"), "Claude Code", "until it was asked")
+
+    def test_claude_code_starts_on_opus_5_6_at_high_effort(self):
+        claude_ui, config = self.claude(), self.settings.config
+        self.assertEqual((config.CLAUDE_CODE_MODEL, config.CLAUDE_CODE_EFFORT), ("claude-opus-5-6", "high"))
+        self.assertEqual(self.settings._BY_ID["CLAUDE_CODE"][3], "claude-opus-5-6")
+        self.assertEqual(type(self.prefs).__annotations__["claude_effort"].options["default"], "high")
+        self.prefs.model, self.prefs.claude_effort = "claude-opus-5-6", "high"
+        values = self.settings.values()
+        self.assertEqual((values["LOOPCUT_MODEL"], values["LOOPCUT_REASONING_EFFORT"]), ("claude-opus-5-6", "high"))
+        self.assertEqual([option[0] for option in self.settings.model_options() if option[3]], ["opus"], "its row is the chosen one")
+        self.assertEqual(len(self.settings.model_options()), 3, "and it is not listed twice")
+        self.assertEqual(self.settings.model_label("claude-opus-5-6"), "Claude Opus")
+        claude_ui.settle_model(self.prefs)
+        self.assertEqual(self.prefs.model, "claude-opus-5-6")
+        claude_ui._state["models"] = []
+        claude_ui.settle_model(self.prefs)
+        self.assertEqual(self.prefs.model, "claude-opus-5-6", "nobody was asked yet")
+        self.assertEqual([self.settings.model_label(m) for m in ("claude-opus-5-6", "claude-haiku-4-5-20251001")],
+                         ["Claude Opus 5.6", "Claude Haiku 4.5"])
+        claude_ui._state["models"] = [{"id": "default", "label": "Default", "resolved": "claude-sonnet-5-6", "efforts": [], "listed": True}]
+        claude_ui.settle_model(self.prefs)
+        self.assertEqual(self.prefs.model, "default", "an account without it gets Claude Code's own default")
+
+    def test_a_turn_needs_no_key_and_asks_only_for_an_effort_the_model_takes(self):
+        claude_ui = self.claude()
+        self.prefs.claude_effort = "high"
+        values = self.settings.values()
+        self.assertEqual([values[k] for k in ("LOOPCUT_BASE_URL", "LOOPCUT_MODEL", "LOOPCUT_REASONING_EFFORT")],
+                         ["claude-code://local", "default", "high"])
+        self.prefs.model = "haiku"
+        self.assertEqual(self.settings.values()["LOOPCUT_REASONING_EFFORT"], "")
+        claude_ui._state["usable"] = None
+        self.assertIn("LOOPCUT_BASE_URL", self.settings.values(), "not looked for yet: the turn finds out itself")
+        claude_ui._state["usable"] = False
+        self.assertNotIn("LOOPCUT_BASE_URL", self.settings.values(), "the panel asks to set it up")
 
     def test_gemini_and_kimi_presets(self):
         by_id = self.settings._BY_ID

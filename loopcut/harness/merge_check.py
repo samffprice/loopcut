@@ -88,7 +88,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkout
 checkout.use()
-from loopcut import checkpoints, merge, ownership  # noqa: E402
+from loopcut import checkpoints, merge, ownership, scene_diff  # noqa: E402
 from loopcut.ownership import STAMP  # noqa: E402
 
 DOT_NUM = re.compile(r"\.\d{3}$")
@@ -863,6 +863,21 @@ def spike_checks(spawn: merge.Spawn, report: merge.MergeReport, manifests: dict)
     refs = external_refs()
     check("nothing merged points at a result.blend: no weak references, every path found, render_job's check passes",
           not refs, json.dumps(refs))
+
+
+def settled_materials(tmp: Path) -> None:
+    """A material that arrives reads as it will after Blender's next update of its nodes."""
+    made = bpy.data.materials.new("Arrives")
+    made.use_nodes = True
+    bpy.data.libraries.write(str(tmp / "arrives.blend"), {made})
+    bpy.data.materials.remove(made)
+    merge._append(str(tmp / "arrives.blend"))
+    arrived = bpy.data.materials["Arrives"]
+    before = scene_diff.snapshot()
+    arrived.node_tree.interface_update(bpy.context)
+    changes = scene_diff.lines(scene_diff.diff(before, scene_diff.snapshot()))
+    check("a merged material does not change by itself afterwards (that read as the user's edit)", not changes, changes)
+    bpy.data.materials.remove(arrived)
 
 
 def wave_1(tmp: Path, live_path: Path, data: dict) -> tuple:
@@ -1679,6 +1694,7 @@ def main() -> int:
         wave_materials(tmp, live_path)
         wave_collections(tmp, live_path)
         wave_shot(tmp, live_path)
+        settled_materials(tmp)
         wave_support(tmp, live_path)
         mesh_validate_check(tmp)
         prefix_rule_check()

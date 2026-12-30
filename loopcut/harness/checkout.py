@@ -38,3 +38,8 @@ def use() -> None:
     spec.loader.exec_module(module)
     from loopcut import version_guard
     version_guard.register("loopcut", PACKAGE, module.bl_info["version"])
+    # A thread of the bundled copy may have imported a module of this one just now, before the guard could stamp it.
+    for name in [name for name in sys.modules if name.startswith("loopcut.") and name != "loopcut.version_guard"
+                 and not hasattr(sys.modules[name], "__loopcut_version__")]:
+        sys.modules.pop(name)
+        module.__dict__.pop(name.partition(".")[2], None)

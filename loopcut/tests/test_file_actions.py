@@ -572,6 +572,7 @@ class HostActionsTest(unittest.TestCase):
             'cloud_account': SimpleNamespace(DEFAULTS={}, project_override=lambda scene: None),
             'cloud_jobs': SimpleNamespace(ui_rows=lambda: []),
             'chatgpt_ui': SimpleNamespace(status=lambda: None),
+            'claude_ui': SimpleNamespace(status=lambda: None),
             'onboarding': SimpleNamespace(hints_dismissed=lambda: True),
             'own_key_ui': SimpleNamespace(panel_line=lambda: ''),
         }
